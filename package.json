@@ -1,0 +1,84 @@
+{
+	"name": "navier-stokes",
+	"version": "0.1.0",
+	"description": "Real-time fluid for the web: backgrounds, titles, reveals, liquid buttons, watercolour. Any framework, WebGPU.",
+	"type": "module",
+	"license": "MIT",
+	"author": "Tommy Zhao (https://github.com/tommyyzhao)",
+	"homepage": "https://github.com/tommyyzhao/navier-stokes#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/tommyyzhao/navier-stokes.git"
+	},
+	"bugs": {
+		"url": "https://github.com/tommyyzhao/navier-stokes/issues"
+	},
+	"keywords": [
+		"fluid",
+		"simulation",
+		"navier-stokes",
+		"webgpu",
+		"wgsl",
+		"canvas",
+		"metaball",
+		"liquid",
+		"watercolor",
+		"background",
+		"react",
+		"svelte",
+		"vue",
+		"liquid-glass",
+		"drag"
+	],
+	"sideEffects": false,
+	"files": [
+		"dist"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./metaball": {
+			"types": "./dist/metaball.d.ts",
+			"default": "./dist/metaball.js"
+		},
+		"./water": {
+			"types": "./dist/water.d.ts",
+			"default": "./dist/water.js"
+		},
+		"./ink": {
+			"types": "./dist/ink.d.ts",
+			"default": "./dist/ink.js"
+		},
+		"./glass": {
+			"types": "./dist/glass.d.ts",
+			"default": "./dist/glass.js"
+		},
+		"./jelly": {
+			"types": "./dist/jelly.d.ts",
+			"default": "./dist/jelly.js"
+		},
+		"./presets": {
+			"types": "./dist/presets.d.ts",
+			"default": "./dist/presets.js"
+		}
+	},
+	"scripts": {
+		"build": "bun build.ts",
+		"check": "tsc --noEmit",
+		"demo": "bun build.ts && bun --port=4321 demo/index.html",
+		"test": "bun test test",
+		"prepublishOnly": "bun run check && bun run build && bun run test"
+	},
+	"devDependencies": {
+		"@types/react": "^19.3.4",
+		"@webgpu/types": "^0.1.74",
+		"playwright": "^1.66.1",
+		"react": "^19.3.1",
+		"react-dom": "^19.3.1",
+		"svelte": "^5.63.0",
+		"typescript": "^7.1.2",
+		"vue": "^3.5.48"
+	}
+}
