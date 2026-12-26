@@ -291,9 +291,9 @@ const cases = {
 	},
 	async survived() {
 		const c = document.querySelector('canvas')!;
-		for (let i = 0; i < 50 && devices < 2; i++) await wait(100);
-		await wait(500);
-		return { devices, painted: (await painted(c)) > 100, state: c.dataset.fluid };
+		let shown = 0;
+		for (let i = 0; i < 100 && !(devices > 1 && shown > 100); i++) { await wait(200); shown = await painted(c).catch(() => 0); } // a busy computer takes its time to start a new GPU process
+		return { devices, painted: shown > 100, state: c.dataset.fluid };
 	},
 	async early() {
 		const c = canvas();
@@ -554,16 +554,16 @@ const cases = {
 	/** Any element as jelly, and two fingers at once. */
 	async loose() {
 		dense();
-		const make = (html: string) => { const e = element(html, 'position:relative;width:400px;height:240px;padding:0'); e.querySelectorAll<HTMLElement>('.pill').forEach((p) => { p.setPointerCapture = () => {}; }); return e; }, frames = (n: number) => new Promise<void>((r) => { const go = () => (n-- ? requestAnimationFrame(go) : r()); go(); });
+		const make = (html: string) => { const e = element(html, 'position:relative;width:400px;height:240px;padding:0'); e.querySelectorAll<HTMLElement>('.pill').forEach((p) => { p.setPointerCapture = () => {}; }); return e; };
 		const send = (box: Element, type: string, x: number, y: number, to: EventTarget = window, pointerId = 1) => { const r = box.getBoundingClientRect(); to.dispatchEvent(new PointerEvent(type, { clientX: r.x + x, clientY: r.y + y, pointerId, pointerType: 'touch', buttons: 1, bubbles: true, cancelable: true })); };
 		const pill = (x: number) => `<div class="pill" tabindex="0" style="position:absolute;left:${x}px;top:80px;width:100px;height:60px;border-radius:30px;transform:none"></div>`, place = (e: HTMLElement) => parseFloat(e.style.translate || '0');
 		const box = make(pill(40)), e = box.querySelector<HTMLElement>('.pill')!, j = jelly(), stop = j(e)!, out: Record<string, unknown> = {};
-		send(box, 'pointerdown', 90, 110, e); let bent = 0; for (let i = 1; i <= 15; i++) { send(box, 'pointermove', 90 + i * 6, 110); await frames(1); bent = Math.max(bent, new DOMMatrix(e.style.transform).a); }
-		await frames(20); out.held = place(e); send(box, 'pointerup', 180, 110); out.bent = bent; send(box, 'pointerdown', 180, 110, e); for (let i = 1; i <= 10; i++) { send(box, 'pointermove', 180 + i * 25, 110); await frames(1); } await frames(20); send(box, 'pointerup', 430, 110); const flat = () => e.style.transform === 'matrix(1, 0, 0, 1, 0, 0)' || e.style.transform.startsWith('matrix(1.0000, 0.0000, 0.0000, 1.0000'); await until(flat);
+		send(box, 'pointerdown', 90, 110, e); let bent = 0; for (let i = 1; i <= 15; i++) { send(box, 'pointermove', 90 + i * 6, 110); await wait(16); bent = Math.max(bent, new DOMMatrix(e.style.transform).a); }
+		await wait(400); out.held = place(e); send(box, 'pointerup', 180, 110); out.bent = bent; send(box, 'pointerdown', 180, 110, e); for (let i = 1; i <= 10; i++) { send(box, 'pointermove', 180 + i * 25, 110); await wait(16); } await wait(400); send(box, 'pointerup', 430, 110); const flat = () => e.style.transform === 'matrix(1, 0, 0, 1, 0, 0)' || e.style.transform.startsWith('matrix(1.0000, 0.0000, 0.0000, 1.0000'); await until(flat);
 		out.wall = place(e); out.flat = e.style.transform; e.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true })); await wait(300); await until(flat); out.arrow = place(e) - (out.wall as number);
 		stop(); out.own = [e.style.translate, e.style.transform, e.style.cursor];
 		const two = make(pill(20) + pill(240)), m = metaball({ bodies: '.pill', drag: true, material: 'jelly', breaks: false }); m(two); await m.ready; const [a, b] = two.querySelectorAll<HTMLElement>('.pill');
-		send(two, 'pointerdown', 70, 110, a, 1); send(two, 'pointerdown', 290, 110, b, 2); send(two, 'pointerdown', 75, 110, a, 3); for (let i = 1; i <= 10; i++) { send(two, 'pointermove', 70, 110 + i * 5, window, 1); send(two, 'pointermove', 290, 110 - i * 5, window, 2); await frames(1); } await frames(15);
+		send(two, 'pointerdown', 70, 110, a, 1); send(two, 'pointerdown', 290, 110, b, 2); send(two, 'pointerdown', 75, 110, a, 3); for (let i = 1; i <= 10; i++) { send(two, 'pointermove', 70, 110 + i * 5, window, 1); send(two, 'pointermove', 290, 110 - i * 5, window, 2); await wait(16); } await wait(300);
 		out.two = (stageOf(two) as any).drops.bodies.map((x: any) => Math.round(x.soft.c[1])); send(two, 'pointerup', 70, 160, window, 1); send(two, 'pointerup', 290, 60, window, 2); out.free = (stageOf(two) as any).drops.bodies.map((x: any) => !x.soft.held);
 		return out;
 	},

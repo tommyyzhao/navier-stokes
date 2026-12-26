@@ -9,8 +9,18 @@ const awake = new Set<Stage<any>>();
 const motion = () => matchMedia('(prefers-reduced-motion: reduce)');
 export const still = () => motion().matches;
 let ticking = 0, last = 0;
-/** Where compiling stops the page, effects are built one after another, so each shows as soon as it can. */
-let turn: Promise<unknown> = Promise.resolve();
+/** Where compiling stops the page, effects are built one after another, so each shows as soon as it can: first those on screen. */
+const line: { seen(): boolean; begin(): Promise<void> }[] = [];
+let building = false;
+async function build() {
+	if (building) return;
+	building = true;
+	while (line.length) {
+		await line.splice(Math.max(0, line.findIndex((x) => x.seen())), 1)[0].begin();
+		await new Promise((r) => setTimeout(r, 30)); // lets the page draw one before the next stops it again
+	}
+	building = false;
+}
 
 /** One loop, one submit and one compute pass per frame for every effect on the page: each of those costs the browser more than a small fluid. */
 function tick(now: number) {
@@ -199,8 +209,7 @@ export abstract class Stage<O extends { paused?: boolean }> {
 			this.element.dataset.fluid = 'running';
 			this.wake(true);
 		};
-		// The pause lets the page draw one before the next stops it again.
-		await (compiling.stops ? (turn = turn.then(begin, begin).then(() => new Promise((r) => setTimeout(r, 30)))) : begin());
+		await (compiling.stops ? new Promise<void>((done, fail) => { line.push({ seen: () => this.seen, begin: () => begin().then(done, fail) }); void build(); }) : begin());
 		return !this.gone;
 	}
 

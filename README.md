@@ -138,9 +138,9 @@ This is capacity: how many frames fit. A single light effect gains least, becaus
 
 The table is for a free GPU. While another program keeps the GPU busy with compute work, such as training a model, the lead shrinks: on the same M1 Max the full-screen fluid was typically 2.3x faster and the article page 7x.
 
-The only other GPU tried, a GTX 1080 on Windows, was busy like that the whole time. There the page of buttons was 15x faster, the hero and article 3x to 6x, small elements and paper 2x to 5x, and full-screen effects between 0.8x and 2x, a reveal under a photo being the slowest. An empty WebGPU frame already took Chrome 0.4 ms on that machine, about as long as the lighter effects.
+The only other GPU tried, a GTX 1080 on Windows, was busy like that the whole time. There the page of buttons was 15x faster, the hero and article 3x to 6x, small elements and paper 2x to 5x, and full-screen effects between 0.8x and 2x, a reveal under a photo being the slowest. An empty WebGPU frame already took Chrome 0.4 ms on that machine, about as long as the lighter effects. The demo page, with 56 effects on it, still drew a frame every 4 ms there.
 
-In Safari's engine on macOS every look draws correctly, but its frame times are not measured. It compiles shaders one at a time, so on a first visit to the demo page the first effect shows after 5 s and the others follow about one a second. Other GPUs, Firefox and real phones are untested.
+In Safari's engine on macOS every look draws correctly, but its frame times are not measured. It compiles shaders one at a time, so on a first visit to the demo page the first effect shows after 5 s and the others follow about one a second, those on screen first. The tests pass on Apple and NVIDIA GPUs. Others, Firefox and real phones are untested.
 
 ## Limits
 

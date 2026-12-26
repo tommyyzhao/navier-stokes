@@ -1,4 +1,5 @@
 /** Bundles the library and strips comments and indentation from WGSL. `bun build.ts`. */
+import { basename } from 'node:path';
 import { $, type BunPlugin } from 'bun';
 
 export const wgsl: BunPlugin = {
@@ -22,7 +23,7 @@ if (import.meta.main) {
 	const old = new Set(await Array.fromAsync(new Bun.Glob('*').scan('dist')).catch(() => []));
 	// Split, so that entry points used together share one GPU device and one animation loop.
 	for (const out of await bundle(ENTRIES.map((e) => `src/${e}.ts`), { outdir: 'dist', splitting: true, naming: { chunk: 'shared-[hash].[ext]' } })) {
-		old.delete(out.path.split('/').at(-1)!);
+		old.delete(basename(out.path));
 		console.log(out.path, out.size, 'gzip', Bun.gzipSync(new Uint8Array(await out.arrayBuffer())).length);
 	}
 	await $`bunx tsc -p . --noEmit false --declaration --emitDeclarationOnly --stripInternal --outDir dist/types --rootDir .`;
