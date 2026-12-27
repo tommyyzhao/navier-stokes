@@ -1,5 +1,5 @@
 /** The browser half of fluid.test.ts. */
-import { LARGE, gpu, type Gpu } from '../src/gpu.ts';
+import { LARGE, gpu, compiling, type Gpu } from '../src/gpu.ts';
 import { canDrawHtml, fluid, type FluidOptions } from '../src/index.ts';
 import { glass } from '../src/glass.ts';
 import { ink } from '../src/ink.ts';
@@ -21,6 +21,14 @@ const dense = () => { document.body.style.cssText = 'margin:0;display:flex;flex-
 
 /** Dye as [r, g, b, a, ...] floats. */
 const dye = (g: Gpu, sim: Sim) => texels(g, sim.debug().dye);
+/** Largest displacement of a picture carried by the velocity field. */
+async function displacement(g: Gpu, sim: Sim) {
+	const { folds, bend } = sim as any;
+	const { data } = await texels(g, folds[bend]);
+	let most = 0;
+	for (let i = 0; i < data.length; i += 4) most = Math.max(most, Math.hypot(data[i], data[i + 1]));
+	return most;
+}
 async function texels(g: Gpu, texture: GPUTexture): Promise<{ w: number; h: number; data: Float16Array }> {
 	const { width: w, height: h } = texture, row = Math.ceil((w * 8) / 256) * 256;
 	const to = g.device.createBuffer({ size: row * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
@@ -67,6 +75,253 @@ async function painted(c: HTMLCanvasElement, floor = 30) {
 
 let devices = 0;
 const cases = {
+	async filledLens() {
+		const box = element('<button class="lens">+</button>', 'position:relative;width:320px;height:140px;margin:0');
+		const lens = box.querySelector('button')!;
+		lens.style.cssText = 'position:absolute;left:80px;top:35px;width:160px;height:70px;border-radius:36px;background:blue;box-shadow:0 1px 4px black';
+		const inside = fluid({ resolution: 40, detail: 80, fade: 0, splats: [{ at: [.3, .5], dye: 'red', radius: .07 }] });
+		const m = metaball({ bodies: '.lens', drag: true, paused: true, inside, accent: '#00ffff' });
+		m(box); await m.ready;
+		const g = (await gpu())!, sim: Sim = (stageOf(box) as any).inner;
+		const peak = async (channel: number) => {
+			m.step();
+			const { data } = await dye(g, sim);
+			let max = 0;
+			for (let i = channel; i < data.length; i += 4) max = Math.max(max, data[i]);
+			return max;
+		};
+		const red = await peak(0), clear = await peak(1);
+		press(box, 'pointermove', .5, .5);
+		const added = await peak(1);
+		for (let i = 0; i < 12; i++) m.step();
+		const held = await peak(1);
+		const more = lens.cloneNode(true) as HTMLElement;
+		more.style.cssText = 'position:absolute;left:10px;top:5px;width:44px;height:44px;background:red;box-shadow:0 1px 4px black';
+		box.append(more);
+		await until(() => more.style.boxShadow === 'none');
+		const plates = [lens, more].map((el) => [getComputedStyle(el).backgroundColor, getComputedStyle(el).boxShadow]);
+		m(null);
+		await until(() => !box.querySelector('canvas'));
+		return { red, clear, added, held, plates, restored: getComputedStyle(more).backgroundColor };
+	},
+	async touch() {
+		const button = document.body.appendChild(document.createElement('button'));
+		button.style.cssText = 'display:block;width:176px;height:88px;color:white;background:#061d35;border:none';
+		button.textContent = 'Make a ripple';
+		const title = element('Enamel', 'font:bold 48px Georgia;text-align:center;color:#b3261e;background:white;margin:0');
+		const light = water({ look: 'light', hover: false, paused: true, maxDpr: 1.5 });
+		const enamel = water({ look: 'enamel', hover: true, paused: true, maxDpr: 2 });
+		light(button); enamel(title);
+		await Promise.all([light.ready, enamel.ready]);
+		const sample = (el: HTMLElement, f: typeof light) => {
+			f.step(1 / 60);
+			const c = el.querySelector('canvas')!, ctx = new OffscreenCanvas(c.width, c.height).getContext('2d')!;
+			ctx.drawImage(c, 0, 0);
+			return ctx.getImageData(0, 0, c.width, c.height).data;
+		};
+		const initial = sample(button, light);
+		press(button, 'pointermove'); press(button, 'pointerdown');
+		const waiting = sample(button, light);
+		button.click();
+		for (let i = 0; i < 4; i++) light.step();
+		const ripple = sample(button, light);
+		const rest = sample(title, enamel);
+		// Touch the solid stem of the first letter. Colour alone cannot tell a
+		// moving glaze from a shifting light. Measure displaced volume as well.
+		const c = title.querySelector('canvas')!, row = Math.floor(c.height / 3);
+		let x = 0;
+		while (x < c.width && rest[4 * (row * c.width + x) + 3] < 245) x++;
+		if (x === c.width) throw new Error('Missing enamel glyph');
+		const contact = (type: string) => press(title, type, (x + 5) / c.width, (row + .5) / c.height);
+		const { device } = (await gpu())!;
+		const glaze = async () => {
+			const stage = stageOf(title) as any, state: GPUBuffer = stage.state[stage.flip];
+			const copy = device.createBuffer({ size: state.size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+			const encoder = device.createCommandEncoder();
+			encoder.copyBufferToBuffer(state, 0, copy, 0, state.size);
+			device.queue.submit([encoder.finish()]);
+			await copy.mapAsync(GPUMapMode.READ);
+			const field = new Float32Array(copy.getMappedRange());
+			let low = 0, high = 0, volume = 0;
+			for (let i = 0; i < field.length; i += 2) {
+				low = Math.min(low, field[i]); high = Math.max(high, field[i]); volume += field[i];
+			}
+			copy.destroy();
+			return { low, high, volume };
+		};
+		contact('pointermove');
+		for (let i = 0; i < 7; i++) enamel.step(1 / 60);
+		const hover = sample(title, enamel), hollow = await glaze();
+		let changed = 0, edges = 0;
+		for (let i = 0; i < rest.length; i += 4) {
+			if (Math.abs(hover[i] - rest[i]) > 5) changed++;
+			if (hover[i + 3] !== rest[i + 3]) edges++;
+		}
+		contact('pointerdown');
+		for (let i = 0; i < 8; i++) enamel.step(1 / 60);
+		const pushed = await glaze();
+		contact('pointerup'); contact('pointerleave');
+		for (let i = 0; i < 60; i++) enamel.step(1 / 60);
+		const settled = await glaze();
+		const width = button.querySelector('canvas')!.width;
+		light.set({ maxDpr: 1 });
+		return {
+			width, resized: button.querySelector('canvas')!.width,
+			beforeClick: count(waiting, (x) => x > 0) - count(initial, (x) => x > 0),
+			ripple: count(ripple, (x) => x > 12),
+			changed, edges, hollow, pushed, settled
+		};
+	},
+	async pacedContact() {
+		// Control GPU completion without guessing how fast the host draws.
+		const pending: (() => void)[] = [];
+		GPUQueue.prototype.onSubmittedWorkDone = () => new Promise<undefined>((resolve) => pending.push(() => resolve(undefined)));
+		const c = canvas(), f = fluid({ resolution: 48, bursts: { every: 1 } });
+		f(c); await f.ready;
+		const frames = async () => { for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame); };
+		await frames();
+		const idle = pending.length;
+		press(c); await frames();
+		const contact = pending.length;
+		press(c); press(c); await frames();
+		const blocked = pending.length;
+		pending.shift()?.(); await frames();
+		const replay = pending.length;
+		pending.shift()?.(); await frames();
+		return [idle, contact, blocked, replay, pending.length];
+	},
+	async casing() {
+		const b = document.body.appendChild(document.createElement('button'));
+		b.style.cssText = 'width:142px;height:54px;border-radius:27px;padding:0;border:1px solid black;color:#fff';
+		b.textContent = 'Obsidian';
+		const f = fluid({ ...presets.obsidian, shape: undefined });
+		f(b); await f.ready;
+		await until(() => !stageOf(b)!.running);
+		const c = b.querySelector('canvas')!, ctx = new OffscreenCanvas(c.width, c.height).getContext('2d', { willReadFrequently: true })!;
+		const read = () => {
+			f.step(0);
+			ctx.clearRect(0, 0, c.width, c.height); ctx.drawImage(c, 0, 0);
+			return ctx.getImageData(0, 0, c.width, c.height).data;
+		};
+		const rest = read(), still = !stageOf(b)!.running;
+		press(b, 'pointerdown', .44);
+		const awake = stageOf(b)!.running;
+		f.set({ paused: true });
+		for (let i = 0; i < 9; i++) f.step(1 / 60);
+		const moves = hash(rest) !== hash(read());
+		const sim = (stageOf(b) as any).sim;
+		const surface = sim.debug().dye, job = sim.plan.paintSmall;
+		f.set({ glass: { thickness: .094, frost: 0, reflectivity: 0 } });
+		const clear = read();
+		f.set({ glass: { thickness: .094, frost: .07, reflectivity: 0 } });
+		const frosted = read();
+		f.set({ glass: { thickness: .094, frost: .07, reflectivity: .9 } });
+		const lit = read();
+		let sharp = 0, soft = 0, rim = 0, side = 0;
+		for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
+			const i = 4 * (x + y * c.width);
+			if (x > 60 && x < c.width - 60 && y > 17 && y < c.height - 17) {
+				sharp += Math.abs(clear[i] - clear[i + 4]);
+				soft += Math.abs(frosted[i] - frosted[i + 4]);
+			}
+			if (y < 10 && x === c.width / 2) rim = Math.max(rim, lit[i] - frosted[i]);
+			if (x < 10 && y === c.height / 2) side = Math.max(side, lit[i] - frosted[i]);
+		}
+		return { still, awake, moves, sharp, soft, rim, side, corner: lit[3], same: job === sim.plan.paintSmall && surface === sim.debug().dye };
+	},
+	async metalFields() {
+		// Compare both dispatch schedules on the same GPU, including a partial
+		// tile, curved mask, unequal field sizes and changing ping-pong indices.
+		const original = compiling.stops;
+		async function sample(shared: boolean, stirred: boolean) {
+			compiling.stops = shared;
+			const { g, sim } = await run({
+				shape: { type: 'circle', r: .48 }, resolution: 52, detail: 91,
+				heat: stirred ? { lift: .12 } : undefined, viscosity: .0002, sharpness: stirred ? .5 : 0, light: 0
+			}, 11, jets.map((p) => ({ ...p, heat: .5 })));
+			const { advance, upper, carry } = (sim as any).plan;
+			const fields = await Promise.all([texels(g, sim.debug().velocity), dye(g, sim)]);
+			sim.destroy();
+			return { shared: !!advance && advance === upper && advance === carry, fields };
+		}
+		try {
+			const shared = [], errors = [];
+			for (const stirred of [false, true]) {
+				const a = await sample(false, stirred), b = await sample(true, stirred);
+				shared.push(a.shared, b.shared);
+				for (const [j, { data }] of a.fields.entries()) {
+					let delta = 0, energy = 0;
+					for (let i = 0; i < data.length; i++) {
+						delta += (data[i] - b.fields[j].data[i]) ** 2;
+						energy += data[i] ** 2;
+					}
+					errors.push(Math.sqrt(delta / energy));
+				}
+			}
+			return { shared, errors };
+		} finally { compiling.stops = original; }
+	},
+	async sharedPaint() {
+		compiling.stops = true;
+		const g = (await gpu())!, entries: string[] = [];
+		const host = { ...g, job: ((...args) => { entries.push(args[1]); return g.job(...args); }) as Gpu['job'] };
+		const options: FluidOptions = { shape: { type: 'circle', r: .48 }, resolution: 48, light: 0, background: null, fade: 0 };
+		const sim = new Sim(host, options, 160, 80); await sim.ready; sim.clear();
+		const { paint, advance } = (sim as any).plan, v = target(g, 160, 80);
+		frame(g, sim, v.createView(), [{ at: [.5, .5], radius: .12, dye: 'red' }]);
+		sim.set({ ...options, ink: true, heat: { lift: 2 }, sharpness: .45 }); await sim.ready;
+		const next = (sim as any).plan, eager = entries.includes('copy');
+		const same = !!paint && paint === next.paint && advance === next.advance;
+		// Two sizes before the first blit compiles. Only the latest may win.
+		sim.set(options, 200, 100); sim.set(options, 244, 122);
+		await sim.ready;
+		const result = await dye(g, sim);
+		v.destroy(); sim.destroy();
+		return { same, eager, size: [result.w, result.h], red: result.data[4 * (61 * 244 + 122)] };
+	},
+	async iconWave() {
+		const b = document.body.appendChild(document.createElement('button'));
+		b.innerHTML = '<svg width="40" height="40"><path d="M0 0L30 20"/></svg><span>Make a ripple</span>';
+		const svg = b.querySelector('svg')!, path = b.querySelector('path')!, label = b.querySelector('span')!;
+		const light = water({ look: 'light', hover: 'svg', paused: true });
+		light(b); await light.ready;
+		const waves = () => (stageOf(b) as any).presses.length;
+		const enter = (to: Element, from: Element, pointerType = 'mouse') => {
+			to.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType, relatedTarget: from }));
+			return waves();
+		};
+		const counts = [enter(label, b), enter(svg, label), enter(path, svg)];
+		press(svg, 'pointermove'); press(svg, 'pointermove', 0.8);
+		counts.push(waves(), enter(label, path), enter(path, label), enter(svg, label, 'touch'));
+		press(svg, 'pointerdown'); counts.push(waves());
+		b.click(); counts.push(waves());
+		return counts;
+	},
+	async engraving() {
+		const button = element('+', 'font:bold 30px/44px Arial;text-align:center;width:44px;height:44px;border-radius:22px');
+		const m = metaball({ look: 'mercury', pointer: 'push', paused: true });
+		m(button); await m.ready;
+		const c = button.querySelector('canvas')!, ctx = new OffscreenCanvas(30, 30).getContext('2d', { willReadFrequently: true })!;
+		const read = () => {
+			m.step(0);
+			ctx.drawImage(c, 15 - c.width / 2, 15 - c.height / 2);
+			return ctx.getImageData(0, 0, 30, 30).data;
+		};
+		const cut = read(), hidden = getComputedStyle(button).webkitTextFillColor;
+		m.set({ emboss: false });
+		await until(() => getComputedStyle(button).webkitTextFillColor !== hidden);
+		const plain = read();
+		let bright = 0, dark = 0;
+		for (let i = 0; i < cut.length; i += 4) {
+			const delta = cut[i + 1] - plain[i + 1];
+			if (delta > 20) bright++;
+			if (delta < -40) dark++;
+		}
+		press(button, 'pointermove', .9);
+		for (let i = 0; i < 10; i++) m.step();
+		const { forces, tip, bodies } = (stageOf(button) as any).drops;
+		return { bright, dark, hidden, material: forces.material, repelled: tip.k < 0 && bodies[0].dx < -1 };
+	},
 	async divergence() {
 		const out: Record<string, number> = {};
 		for (const [name, o] of Object.entries<FluidOptions>({
@@ -96,6 +351,115 @@ const cases = {
 	async repeat() {
 		const once = async (o: FluidOptions) => { const { g, sim } = await run(o, 90, jets); return hash((await dye(g, sim)).data); };
 		return { a: await once({}), b: await once({}), other: await once({ swirl: 0 }) };
+	},
+	async sparks() {
+		const g = (await gpu())!, sim = new Sim(g, { seed: 61, particles: { count: 512 } }, W, H), view = target(g).createView();
+		await sim.ready;
+		const replay = async () => {
+			sim.clear();
+			for (let i = 0; i < 7; i++) frame(g, sim, view, jets);
+			const dots = (sim as any).dots as GPUBuffer;
+			const to = g.device.createBuffer({ size: dots.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+			const e = g.device.createCommandEncoder();
+			e.copyBufferToBuffer(dots, 0, to, 0, dots.size);
+			g.device.queue.submit([e.finish()]);
+			await to.mapAsync(GPUMapMode.READ);
+			const values = new Float32Array(to.getMappedRange());
+			const result = [hash(values), new Set(values.filter((_, i) => i % 4 === 0)).size];
+			to.destroy();
+			return result;
+		};
+		return [await replay(), await replay()];
+	},
+	async orbit() {
+		const g = (await gpu())!, samples = [];
+		for (const aspect of [1, 2]) {
+			const sim = new Sim(g, { ...presets.ring, seed: 23, bursts: { ...presets.ring.bursts!, every: 0 } }, 240 * aspect, 240);
+			await sim.ready;
+			const fire = () => (sim as any).burst() as Push[];
+			const a = fire(), b = fire();
+			sim.clear();
+			const replay = JSON.stringify(fire()) === JSON.stringify(a);
+			const jets = [a, b].flatMap((pulse) => pulse.map(({ at: [u, v], velocity }, i) => {
+				const x = (u - .5) * aspect, y = v - .5, [dx, dy] = velocity!;
+				const [nextU, nextV] = pulse[(i + 1) % pulse.length].at;
+				return { r: Math.hypot(x, y), tangent: x * dx + y * dy, turn: x * dy - y * dx, spacing: Math.hypot((u - nextU) * aspect, v - nextV) };
+			}));
+			samples.push({ jets, replay, rotated: a[0].at[0] !== b[0].at[0] });
+			sim.destroy();
+		}
+		return samples;
+	},
+	async rawStroke() {
+		const c = canvas(), f = fluid({ pointer: 'drag' });
+		c.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:150px';
+		f(c); await f.ready;
+		const stage = stageOf(c) as any;
+		const sample = (type: string, x: number, t: number) => {
+			const e = new PointerEvent(type, { pointerId: 2, pointerType: 'touch', buttons: 1, clientX: x, clientY: 75, bubbles: true });
+			Object.defineProperty(e, 'timeStamp', { value: t });
+			c.dispatchEvent(e);
+		};
+		sample('pointerdown', 30, 100);
+		sample('pointerrawupdate', 150, 110);
+		const stroke = () => (stage.strokes(1 / 60) as Push[]).map(s => [s.from![0], s.at[0]]);
+		const first = stroke();
+		sample('pointermove', 105, 105); // an older report must not drag the tip back
+		sample('pointermove', 135, 110); // the browser's resampled copy
+		const duplicate = stroke();
+		sample('pointermove', 270, 120); // still take normal moves without an early report
+		return [first, duplicate, stroke()];
+	},
+	async quickStroke() {
+		const c = canvas(), f = fluid({ pointer: 'drag' });
+		c.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:150px';
+		f(c); await f.ready;
+		const stage = stageOf(c) as any;
+		const send = (type: string, x: number) => c.dispatchEvent(new PointerEvent(type, {
+			clientX: x, clientY: 75, pointerId: 2, buttons: +(type === 'pointerdown' || type === 'pointermove'), pointerType: 'touch', bubbles: true
+		}));
+		const end = (type: string) => {
+			send('pointerdown', 30); send('pointermove', 270); send(type, 270);
+			return (stage.strokes(1 / 60) as Push[]).map((s) => [s.from![0], s.at[0]]);
+		};
+		return [end('pointerup'), stage.strokes(1 / 60), end('pointercancel'), stage.pointer.size];
+	},
+	async thinBursts() {
+		const g = (await gpu())!, shape = { type: 'rect' as const, x: 0.495, y: 0.25, w: 0.01, h: 0.5 };
+		const sim = new Sim(g, { shape, resolution: 128, seed: 3, bursts: { every: 0, count: 64 } }, 400, 400);
+		await sim.ready;
+		const sample = () => (sim as any).burst() as Push[];
+		const first = sample();
+		sim.clear();
+		const repeated = sample();
+		sim.set({ shape: { ...shape, x: 0.245 }, resolution: 128, seed: 3, bursts: { every: 0, count: 64 } });
+		await sim.ready;
+		const onLine = (set: Push[], x: number) => set.filter(({ at: [u, v] }) => Math.abs(u - x) < 1 / 128 && v >= .25 && v <= .75).length;
+		return [onLine(first, .5), onLine(sample(), .25), JSON.stringify(first) === JSON.stringify(repeated)];
+	},
+	async replay() {
+		const g = (await gpu())!, c = canvas(), f = fluid({
+			seed: 77, bursts: { every: 0.1, count: 2 }, pointer: { on: 'drag', heat: 0.75 },
+			turbulence: { strength: 0.12 }, heat: { lift: 0, cooling: 1 }, background: '#000'
+		});
+		f(c); await f.ready;
+		const stage = stageOf(c) as any;
+		f.set({ paused: true });
+		stage.wake = () => {};
+		const replay = async () => {
+			f.reset();
+			f.set({ paused: false });
+			const r = c.getBoundingClientRect();
+			c.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, buttons: 1, clientX: r.x + 63, clientY: r.y + 61 }));
+			c.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+			f.set({ paused: true });
+			for (let i = 0; i < 21; i++) f.step();
+			const { data } = await dye(g, stage.sim);
+			return [hash(data), data.some((v, i) => i % 4 === 3 && v > 0.1)];
+		};
+		const first = await replay(), again = await replay();
+		f.set({ seed: 78 });
+		return { first, again, other: await replay() };
 	},
 	async bounds() {
 		const { g, sim } = await run({ sharpness: 1, fade: 0 }, 120, [jets[0]]), { data } = await dye(g, sim);
@@ -138,6 +502,55 @@ const cases = {
 		})));
 		return out;
 	},
+	// Also run this case on an actual compatibility GPU. Frame counts alone
+	// missed a broken tile reduction on Adreno that froze the downstream dye.
+	async mobileValve() {
+		const c = canvas();
+		c.style.cssText = 'width:392px;height:83px';
+		const f = fluid({ ...presets.teslaValve, seed: 11, paused: true, resolution: 64, detail: 84, maxDpr: 1.5, bloom: null });
+		const release = f(c);
+		if (!await f.ready) throw new Error('WebGPU required');
+		const { gpu: g, sim } = stageOf(c) as unknown as { gpu: Gpu; sim: Sim };
+		const peaks: number[] = [];
+		for (let i = 1; i <= 300; i++) {
+			f.step(1 / 60);
+			if ([1, 2, 6, 60, 180, 300].includes(i)) {
+				const { data } = await texels(g, sim.debug().velocity);
+				let peak = 0;
+				for (const v of data) peak = Math.max(peak, Math.abs(v));
+				peaks.push(peak);
+			}
+		}
+		const { data, w } = await dye(g, sim);
+		let downstream = 0;
+		for (let i = 0; i < data.length; i += 4) if (i / 4 % w > w * .6) downstream += data[i + 2];
+		release(); c.remove();
+		return { peaks, downstream };
+	},
+	async tesla() {
+		// Leave the opening splats out. The sustained inlet itself must glow.
+		const c = canvas(), f = fluid({ ...presets.teslaValve, seed: 704, paused: true, splats: [] });
+		c.style.cssText = 'width:608px;height:128px';
+		f(c); await f.ready;
+		for (let i = 0; i < 120; i++) f.step(1 / 60);
+		const two = new OffscreenCanvas(608, 128).getContext('2d')!;
+		two.drawImage(c, 0, 0, 608, 128);
+		const { data } = two.getImageData(0, 0, 608, 128);
+		let inlet = 0, coloured = 0;
+		for (let y = 0; y < 128; y++) for (let x = 0; x < 268; x++) {
+			const i = (608 * y + x) * 4, r = data[i], g = data[i + 1], b = data[i + 2];
+			if (x >= 6 && x < 72 && y >= 57 && y < 74) inlet += (r + g + b) / 3;
+			if (x >= 122 && g - r > 45 && b > 100) coloured++;
+		}
+		// At the far end, before the jet arrives, warm a cold patch without adding more dye.
+		const at = [0.98, 0.38] as const;
+		f.splat({ at, dye: [4, 4, 4], radius: 0.04 }); f.step();
+		const cold = pixel(c, ...at)[0];
+		f.splat({ at, heat: 1, radius: 0.04 }); f.step();
+		const hot = pixel(c, ...at)[0];
+		f(null); c.remove();
+		return { inlet: inlet / (66 * 17), coloured, cold, hot };
+	},
 	async looks() {
 		const out: Record<string, number> = {};
 		for (const [name, o] of Object.entries(presets)) {
@@ -147,7 +560,9 @@ const cases = {
 			f(host); await f.ready;
 			const c = host.querySelector('canvas') ?? host as HTMLCanvasElement;
 			if (page) f.splat({ at: [0.5, 0.5], velocity: [1, 0.5], dye: [6, 5, 4], radius: 0.1 });
-			for (let i = 0; i < 30; i++) f.step();
+			if (o.fill?.develop) {
+				for (let i = 0; i < 30 * (o.fill.develop + 4); i++) f.step(1 / 30);
+			} else for (let i = 0; i < 30; i++) f.step();
 			const { width, height } = c, two = new OffscreenCanvas(width, height).getContext('2d')!;
 			two.drawImage(c, 0, 0);
 			const { data } = two.getImageData(0, 0, width, height), shades = new Set<number>();
@@ -320,6 +735,30 @@ const cases = {
 		const u = fluid(); u(free); await u.ready; await wait(200);
 		return { before, after, size, unsized: [free.width, free.height] };
 	},
+	async quietScroll() {
+		const c = canvas(), wall = element('', 'position:absolute;margin:0;left:24px;top:36px;width:40px;height:60px');
+		const f = fluid({ background: null, obstacles: { type: 'element', element: wall }, pointer: { on: 'drag' } });
+		f(c); await f.ready;
+		const stage = stageOf(c) as any, g = (await gpu())!;
+		await until(() => !stage.running);
+		const before = stage.sim.debug().velocity;
+		let textures = 0, submits = 0;
+		const make = g.device.createTexture.bind(g.device), send = g.device.queue.submit.bind(g.device.queue);
+		g.device.createTexture = (spec) => { textures++; return make(spec); };
+		g.device.queue.submit = (jobs) => { submits++; send(jobs); };
+		for (let i = 0; i < 12; i++) {
+			wall.style.left = (28 + i * 10) + 'px';
+			dispatchEvent(new Event('scroll'));
+			await new Promise(requestAnimationFrame);
+		}
+		await wait(250);
+		const idle = { textures, submits, asleep: !stage.running, kept: stage.sim.debug().velocity === before };
+		f.splat({ at: [0.5, 0.33], dye: 'red', radius: 0.22 });
+		await until(() => stage.sim.brightest > 0);
+		const { data, w } = await dye(g, stage.sim);
+		const red = (x: number) => data[(w * 64 + x) * 4];
+		return { idle, wall: red(159), side: red(110) };
+	},
 	async sleep() {
 		const c = canvas(), f = fluid({ fade: 60, splats: [{ at: [0.5, 0.5], dye: 'white' }] });
 		let frames = 0;
@@ -340,11 +779,17 @@ const cases = {
 	async reduced() {
 		const c = canvas(), f = fluid({ fade: 0, splats: [{ at: [0.5, 0.5], dye: 'white', radius: 0.2 }] });
 		f(c); await f.ready; const shot = (await painted(c)) > 100;
+		const paper = canvas(), colour = fluid({ ...presets.afterglow, seed: 4 });
+		colour(paper); await colour.ready;
+		// A frozen initial exposure would leave a blank cream rectangle.
+		colour.step(0);
+		const developed = Array.from({ length: 9 }, (_, i) => pixel(paper, .1 + .1 * i, .5))
+			.some(([r, g, b]) => Math.max(r, g, b) - Math.min(r, g, b) > 50);
 		let frames = 0;
 		const real = GPUCanvasContext.prototype.getCurrentTexture;
 		GPUCanvasContext.prototype.getCurrentTexture = function () { frames++; return real.call(this); };
 		await wait(200);
-		return { frames, painted: shot };
+		return { frames, painted: shot, developed };
 	},
 	/** Every effect on page elements: mounts, draws, shares the device and one submit per frame, and leaves the element as it was. */
 	async controls() {
@@ -399,6 +844,24 @@ const cases = {
 		}
 		return out;
 	},
+	async newSheet() {
+		const paper = element('', 'width:300px;height:200px;margin:0'), sheet = ink({ paused: true });
+		sheet(paper); await sheet.ready;
+		const state = stageOf(paper) as unknown as { state: GPUTexture[][]; flip: number }, g = (await gpu())!;
+		const marks = async () => {
+			const fields = await Promise.all(state.state[state.flip].map((t: GPUTexture) => texels(g, t)));
+			return fields.some(({ data }) => data.some(v => v !== 0));
+		};
+		sheet.step();
+		const opened = await marks();
+		sheet.dab({ x: 100, y: 100, radius: 30, pigment: 2, delay: 10 });
+		sheet.reset();
+		for (let i = 0; i < 30; i++) sheet.step();
+		const cleared = !await marks();
+		sheet.dab({ x: 120, y: 80, radius: 20, pigment: 1 });
+		sheet.step();
+		return { opened, cleared, repainted: await marks() };
+	},
 	/** Pigment on the sheet just after painting and after it has dried, and water left. */
 	async drying() {
 		const g = (await gpu())!, e = element('', 'width:300px;height:200px;margin:0'), f = ink({ wash: false, paused: true }); f(e); await f.ready;
@@ -451,15 +914,31 @@ const cases = {
 		return out;
 	},
 	/** What the owner of the page saw at once and no test did: looks that fade to mud, clicks nobody can see, drops cut off in the air. */
+	async convection() {
+		const sample = async (lift: number) => {
+			const { g, sim } = await run({ ...presets.thermal, heat: { ...presets.thermal.heat, lift } }, 180);
+			const { w, h, data } = await texels(g, sim.debug().velocity);
+			let up = 0, down = 0;
+			// Cross the middle of the pan, well away from the heat sources.
+			for (let y = Math.floor(h * .38); y < h * .65; y++) for (let x = 0; x < w; x++) {
+				const v = data[(y * w + x) * 4 + 3];
+				up = Math.max(up, -v); down = Math.max(down, v);
+			}
+			sim.destroy();
+			return { up, down };
+		};
+		return { hot: await sample(7), cold: await sample(0) };
+	},
 	async seen() {
 		const spread = (c: HTMLCanvasElement) => { const n = 32, two = new OffscreenCanvas(n, n).getContext('2d')!; two.drawImage(c, 0, 0, n, n); const d = two.getImageData(0, 0, n, n).data, L = Array.from({ length: n * n }, (_, i) => 0.21 * d[i * 4] + 0.72 * d[i * 4 + 1] + 0.07 * d[i * 4 + 2]).sort((x, y) => x - y); return L[Math.floor(0.9 * L.length)] - L[Math.floor(0.1 * L.length)]; };
 		const out: Record<string, unknown> = {}, own = requestAnimationFrame; 
 		for (const name of ['afterglow', 'fuzzy', 'marbling', 'thermal'] as const) {
 			const c = canvas(), f = fluid({ ...presets[name], seed: 4 }); f(c); await f.ready; stageOf(c)!.wake = () => {}; await new Promise(own); f.reset();
 			const r = c.getBoundingClientRect(), at = (type: string, i: number, buttons = 0) => dispatchEvent(new PointerEvent(type, { clientX: r.x + r.width * (0.5 + 0.38 * Math.sin(i / 17)), clientY: r.y + r.height * (0.5 + 0.36 * Math.sin(i / 11)), buttons, pointerId: 1, pointerType: 'mouse' }));
-			for (let i = 0; i < 60; i++) f.step(); f.step(0); const first = spread(c);
-			for (let i = 0; i < 600; i++) f.step(1 / 30); f.step(0); const alone = spread(c);
-			for (let i = 0; i < 300; i++) { at('pointermove', i); f.step(); } for (let i = 0; i < 300; i++) f.step(1 / 30); f.step(0); out[name] = [first, alone, spread(c)]; c.remove();
+			for (let i = 0; i < 60; i++) f.step(); f.step(0); const first = spread(c), ground = pixel(c, .5, .5);
+			const advance = (seconds: number) => { for (let i = 0; i < seconds * 30; i++) f.step(1 / 30); f.step(0); return spread(c); };
+			const eight = advance(7), developed = advance(6), alone = advance(7);
+			for (let i = 0; i < 300; i++) { at('pointermove', i); f.step(); } for (let i = 0; i < 300; i++) f.step(1 / 30); f.step(0); out[name] = [first, eight, developed, alone, spread(c), ground]; f(null); c.remove();
 		}
 		const c = canvas(), f = fluid({ background: '#fff', pointer: { on: 'drag', dye: '#7db4ff' } }); f(c); await f.ready; const r = c.getBoundingClientRect(), send = (type: string, x: number, buttons: number) => document.body.dispatchEvent(new PointerEvent(type, { clientX: r.x + r.width * x, clientY: r.y + r.height * 0.5, buttons, button: 0, pointerId: 1, pointerType: 'mouse', bubbles: true }));
 		await wait(50); send('pointerdown', 0.3, 1); send('pointerup', 0.3, 0); await wait(120); f.step(0); const click = 255 - pixel(c, 0.3, 0.5)[0]; await wait(1500); send('pointerdown', 0.8, 1); send('pointerup', 0.8, 0); await wait(60); f.step(0); out.click = click; out.streak = 255 - pixel(c, 0.55, 0.5)[0];
@@ -534,13 +1013,35 @@ const cases = {
 		send('pointerdown', 180); for (let x = 200; x <= 550; x += 25) { send('pointermove', x, window); d.step(); } for (let i = 0; i < 90; i++) d.step(); send('pointerup', 550, window); let most = 0; for (let i = 0; i < 60; i++) { d.step(); most = Math.max(most, Math.abs(body(box).soft.v[0])); } out.most = Math.round(most);
 		return out;
 	},
+	async pinch() {
+		const box = element('<div class="lens" style="position:absolute;left:80px;top:60px;width:160px;height:80px;border-radius:40px"></div>', 'position:relative;width:320px;height:200px;margin:0');
+		const pool = document.createElement('canvas');
+		box.prepend(pool);
+		let broken = 0;
+		const f = fluid({ ...presets.wake, background: new OffscreenCanvas(W, H), pointer: false, paused: true });
+		const m = metaball({ bodies: '.lens', behind: pool, drag: true, strength: .56, paused: true, onbreak: n => broken += n });
+		f(pool); await f.ready; m(box); await m.ready;
+		const g = (await gpu())!, sim = (stageOf(pool) as any).sim;
+		const hover = (x: number) => { press(box, 'pointermove', x / W); m.step(); f.step(); };
+		hover(310); hover(300);
+		const bare = await displacement(g, sim);
+		// Dwell to fill the neck, then pull it past its reach without pressing.
+		for (let i = 0; i < 18; i++) hover(248);
+		for (let x = 249; x <= 273; x += 2) hover(x);
+		const attached = await displacement(g, sim);
+		// Isolate the wake created after release from the earlier pull.
+		f.reset();
+		hover(286);
+		for (let i = 0; i < 8; i++) { m.step(); f.step(); }
+		return { bare, attached, broken, released: await displacement(g, sim), dragged: (stageOf(box) as any).drops.bodies[0].soft.c[0] };
+	},
 	/** A solid body drawn through a picture that the flow carries along. */
 	async wake() {
 		const stripes = new OffscreenCanvas(W, H), c = stripes.getContext('2d')!; c.fillStyle = '#fff'; c.fillRect(0, 0, W, H); c.fillStyle = '#f00'; for (let y = 0; y < H; y += 20) c.fillRect(0, y, W, 10);
 		const { g, sim } = await run({ background: stripes, carry: 0.7, swirl: 4, drag: 0.5 }, 1), view = target(g).createView(), R = 0.16; // of the height
 		for (let i = 0; i <= 40; i++) { const x = 0.25 + (0.4 * i) / 40; frame(g, sim, view, [{ from: [x - 0.06, 0.5], at: [x + 0.06, 0.5], velocity: [0.96, 0], velocityBlend: 1, radius: R / Math.sqrt(W / H), solid: true }]); }
 		const { w, h, data } = await texels(g, sim.debug().velocity), v = (x: number, y: number) => { const i = (Math.round(y * (h - 1)) * w + Math.round(x * (w - 1))) * 4; return [data[i + 2], data[i + 3]]; };
-		const moved = async () => { const { w, h, data } = await texels(g, (sim as any).folds[(sim as any).bend]); let most = 0; for (let i = 0; i < w * h * 4; i += 4) most = Math.max(most, Math.hypot(data[i], data[i + 1])); return most; };
+		const moved = () => displacement(g, sim);
 		const spin = (y: number) => { const e = 0.02; return (v(0.45 + e, y)[1] - v(0.45 - e, y)[1]) / (2 * e * (W / H)) - (v(0.45, y + e)[0] - v(0.45, y - e)[0]) / (2 * e); };
 		const out: Record<string, unknown> = { inside: v(0.65, 0.5)[0], ahead: v(0.8, 0.5)[0], beside: [v(0.65, 0.12)[0], v(0.65, 0.88)[0]], above: v(0.45, 0.42), spins: [spin(0.36), spin(0.64)], carried: await moved(), busy: sim.blank };
 		for (let i = 0; i < 17 * 60; i++) frame(g, sim, view);
@@ -571,8 +1072,8 @@ const cases = {
 	async broken() {
 		const real = console.error; let said = ''; console.error = (...a) => { said += a.join(' '); };
 		const splats = [{ at: [0.5, 0.5], dye: '#0f0', radius: 0.4 }] as const, bad = canvas(), good = canvas(), f = fluid(), g = fluid({ splats, fade: 0 }); f(bad); (stageOf(bad) as any).paint = (compute: () => GPUComputePassEncoder) => compute().dispatchWorkgroups(1e6);
-		await f.ready; g(good); await g.ready; await wait(300); const shown = await painted(good); console.error = real;
-		return { shown: shown > 1000, said: said.includes('cannot be drawn') };
+		const ready = await f.ready; g(good); await g.ready; await wait(300); const shown = await painted(good); console.error = real;
+		return { ready, shown: shown > 1000, said: said.includes('cannot be drawn') };
 	},
 	async dragStill() {
 		const box = element('', 'position:relative;width:400px;height:240px;padding:0'); box.innerHTML = '<div class="pill" style="position:absolute;left:100px;top:80px;width:160px;height:80px;border-radius:40px"></div>';

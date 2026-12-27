@@ -6,102 +6,153 @@
 <meta name="description" content="Real fluid for the web on WebGPU: backgrounds, headings, reveals, liquid buttons, watercolour. Works with any framework.">
 <meta property="og:title" content="navier-stokes: fluid physics for the web">
 <meta property="og:description" content="Real fluid for the web on WebGPU: backgrounds, headings, reveals, liquid buttons, watercolour.">
-<script>document.documentElement.dataset.theme = localStorage.getItem('theme') === 'dark' ? 'dark' : 'light'</script>
+<script>
+try { document.documentElement.dataset.theme = localStorage.getItem('theme') === 'dark' ? 'dark' : 'light' }
+catch { /* Storage may be disabled. CSS defaults to light. */ }
+</script>
 <link rel="icon" href="./favicon.svg">
 <link rel="stylesheet" href="./style.css">
 <canvas id="back" aria-hidden="true"></canvas>
 
-<div class="dock">
-	<nav class="nav" aria-label="Primary">
-		<a class="brand" href="#hero" aria-label="navier-stokes, top of the page"><img src="./logo.jpg" alt="" width="32" height="32"><span id="wordmark">navier-stokes</span></a>
-		<div class="links"><a href="#looks">Looks</a><a href="#scenes">Flow scenes</a><a href="#buttons">Buttons</a><a href="#glass">Glass</a><a href="#reveal">Sticky &amp; reveal</a><a href="#distortion">Distortion</a><a href="#paper">Ink &amp; water</a></div>
-		<button id="more" popovertarget="chapters" aria-label="Sections"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 5h11M2.5 11h11"/></svg></button>
-		<button id="theme" aria-label="Dark theme" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M13.1 10.1A5.6 5.6 0 0 1 5.9 2.9a5.6 5.6 0 1 0 7.2 7.2Z"/></svg></button>
-	</nav>
-</div>
-<nav id="chapters" popover aria-label="Sections"></nav>
-<div id="rail" role="navigation" aria-label="Page sections"></div>
+<nav class="dock" aria-label="Primary">
+	<a class="nav brand" href="#hero" aria-label="navier-stokes, top of the page"><img src="./logo.jpg" alt="" width="32" height="32"><span id="wordmark">navier-stokes</span></a>
+	<div class="nav tools">
+		<div class="links">
+			<a href="#buttons">Controls</a><a href="#glass">Glass</a><a href="#distortion">Refraction</a><a href="#paper">Ink</a><a href="#reveal">Masks</a><a href="#looks">Colour</a><a href="#shapes">Walls</a><a href="#vessels">Orbit</a><a href="#scenes">Flow lab</a>
+			<button id="more" popovertarget="chapters" hidden>More</button>
+			<div id="chapters" popover></div>
+		</div>
+		<button id="theme" aria-label="Dark theme" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M13.1 10.1A5.6 5.6 0 0 1 5.9 2.9a5.6 5.6 0 1 0 7.2 7.2Z"/><g stroke-linecap="round"><circle cx="8" cy="8" r="3.2"/><path d="M8 1v1M8 14v1M1 8h1M14 8h1M3 3l.7.7M12.3 12.3l.7.7M3 13l.7-.7M12.3 3.7l.7-.7"/></g></svg></button>
+	</div>
+</nav>
 
 <main>
-	<section id="hero" data-chapter="Overview">
+	<section id="hero">
 		<div class="valve">
 			<svg preserveAspectRatio="none" aria-hidden="true"><path fill-rule="evenodd"/></svg>
 			<canvas id="valve" role="img" aria-label="A pulsed jet flowing through a Tesla valve"></canvas>
+			<img class="inlet" src="./inlet.webp" fetchpriority="high" alt="" width="1220" height="257">
 			<button class="label" data-about="teslaValve">Tesla valve</button>
 		</div>
-		<h1>Fluid physics for the web.</h1>
-		<p>WebGPU Navier–Stokes. Attach it to any element, in any framework. No dependencies.</p>
-		<p id="missing" hidden></p>
-		<div class="actions">
-			<button class="pill" id="start"><span>Get started</span></button>
-			<a class="pill" id="explore" href="#looks">Explore</a>
-			<div class="install"><code><span>$</span> npm install navier-stokes</code><button class="icon" id="copy" aria-label="Copy install command"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="2"/><path d="M10.5 3.2A1.7 1.7 0 0 0 9 2.5H4.2A1.7 1.7 0 0 0 2.5 4.2V9a1.7 1.7 0 0 0 .7 1.5"/></svg></button></div>
-		</div>
-	</section>
-
-	<section id="vessels" data-chapter="Round vessels"><h2>Round vessels</h2><div class="grid four"></div></section>
-	<section id="looks" data-chapter="Looks"><h2>Looks</h2><div class="grid three low"></div></section>
-	<section id="scenes" data-chapter="Flow scenes"><h2>Flow scenes</h2><div class="grid three"></div></section>
-	<section id="shapes" data-chapter="Shapes"><h2>Shapes, letters and page elements</h2><div class="grid three square"></div></section>
-
-	<section id="buttons" data-chapter="Buttons">
-		<h2>Liquid glass buttons that actually have liquid</h2>
-		<div class="rows">
-			<div class="row" id="filled"><button class="pill">Liquid glass</button><button class="pill">Flamey</button><button class="pill squircle">Frosted</button><button class="pill">Obsidian</button><button class="pill squircle">Prismatic</button><button class="pill dot" aria-label="Add">+</button></div>
-			<button class="label" data-about="filled">fluid</button>
-			<div class="row" id="balls"><button class="pill"><span>Liquid glass</span></button><button class="pill">Chrome</button><button class="pill squircle"><span>Fluid core</span></button><button class="pill dot" aria-label="Water"><span>+</span></button><button class="pill dot" aria-label="Honey"><span>+</span></button><button class="pill dot" aria-label="Shy"><span>+</span></button></div>
-			<button class="label" data-about="balls">metaball</button>
-			<div class="row" id="waters">
-				<button class="pill blue">Press me</button>
-				<fieldset aria-label="Period"><label><input type="radio" name="period" checked><span>Day</span></label><label><input type="radio" name="period"><span>Week</span></label><label><input type="radio" name="period"><span>Year</span></label></fieldset>
-				<label class="drop"><b>Drop a file</b><input type="file" aria-label="Choose a file"></label>
+		<div class="intro">
+			<h1>Fluid physics for the web.</h1>
+			<div class="actions">
+				<button class="pill" id="start"><span>Get started</span></button>
+				<a class="pill" id="explore" href="#buttons"><span>Explore</span></a>
+				<div class="install"><code><span>$</span> npm install navier-stokes</code><button class="icon" id="copy" aria-label="Copy install command"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="2"/><path d="M10.5 3.2A1.7 1.7 0 0 0 9 2.5H4.2A1.7 1.7 0 0 0 2.5 4.2V9a1.7 1.7 0 0 0 .7 1.5"/></svg></button></div>
 			</div>
-			<button class="label" data-about="waters">water</button>
+		</div>
+		<p id="missing" hidden></p>
+	</section>
+
+	<section id="buttons">
+		<h2>Liquid controls</h2>
+		<div class="rows">
+			<div class="row" id="filled"><button class="pill">Liquid glass</button><button class="pill">Ember</button><button class="pill squircle">Frosted</button><button class="pill">Obsidian</button><button class="pill squircle">Prismatic</button><button class="pill dot" aria-label="Add blue dye">+</button></div>
+			<button class="label" data-about="filled">Fluid fills</button>
+			<div class="row" id="balls"><button class="pill"><span>Liquid glass</span></button><button class="pill">Mercury</button><button class="pill squircle"><span>Fluid core</span></button><button class="pill dot" aria-label="Add water"><span>+</span></button><button class="pill dot" aria-label="Add honey"><span>+</span></button><button class="pill dot" aria-label="Add mercury dye">+</button></div>
+			<button class="label" data-about="balls">Liquid materials</button>
+			<div class="vial">
+				<label class="drop">
+					<canvas aria-hidden="true"></canvas>
+					<svg aria-hidden="true" viewBox="0 0 36 36" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3v18m-7-7 7 7 7-7M4 22v4a5 5 0 0 0 5 5h18a5 5 0 0 0 5-5v-4"/></svg>
+					<strong>Drop a file</strong>
+					<input type="file" aria-label="Choose a file">
+				</label>
+				<output aria-live="polite"></output>
+			</div>
+			<button class="label" data-about="impact">File splash</button>
 		</div>
 	</section>
 
-	<section id="glass" data-chapter="Draggable glass">
-		<h2>Glass you can drag, throw and shake</h2>
+	<section id="glass">
+		<h2>Glass in motion</h2>
 		<div class="grid two">
-			<figure><div class="stage" id="several"><img src="./garden.webp" alt="The Garden of Earthly Delights, Hieronymus Bosch"><div class="lens" tabindex="0">Drag me</div><button class="lens dot" aria-label="Add a drop" style="left:20%;top:16%">+</button><button class="lens dot small" aria-label="Add a drop" style="left:75%;top:20%">+</button><button class="lens dot small" aria-label="Add a drop" style="left:70%;top:70%">+</button></div><button class="label" data-about="several">Pill and drops</button></figure>
-			<figure><div class="stage" id="afloat"><canvas></canvas><div class="lens" tabindex="0">Drag me</div></div><button class="label" data-about="afloat">Afloat on the picture</button></figure>
-			<figure><div class="stage" id="jelly"><img src="./garden.webp" alt=""><div class="lens" tabindex="0">Drag me</div></div><button class="label" data-about="jelly">Jelly</button></figure>
-			<figure><div class="stage" id="splash"><img src="./garden.webp" alt=""><div class="lens" tabindex="0">Shake me</div></div><button class="label" data-about="splash">Water</button></figure>
-			<figure><div class="stage" id="swirl"><img src="./garden.webp" alt=""><div class="lens" tabindex="0">Drag me</div></div><button class="label" data-about="swirl">Fluid inside</button></figure>
-			<figure><div class="stage" id="html"><article><h3>Any page content</h3><p>Text, links and other effects can lie behind this one, because the browser bends the page itself. Only Chromium can do that; elsewhere the pill is frosted.</p></article><canvas></canvas><div class="lens" tabindex="0">Drag me</div></div><button class="label" data-about="html">Over live HTML</button></figure>
+			<figure><div class="stage" id="several"><img data-painting alt="The Garden of Earthly Delights, Hieronymus Bosch"><div class="lens" role="group" tabindex="0" aria-label="Draggable lens"></div><button class="lens dot" aria-label="Add a drop" style="left:20%;top:16%">+</button><button class="lens dot small" aria-label="Add a drop" style="left:75%;top:20%">+</button><button class="lens dot small" aria-label="Add a drop" style="left:70%;top:70%">+</button></div><button class="label" data-about="several">Pill and drops</button></figure>
+			<figure><div class="stage" id="afloat"><canvas></canvas><div class="lens" role="group" tabindex="0" aria-label="Draggable lens"></div></div><button class="label" data-about="afloat">Afloat</button></figure>
+			<figure><div class="stage" id="jelly"><img data-painting alt=""><div class="lens" role="group" tabindex="0" aria-label="Draggable lens"></div></div><button class="label" data-about="jelly">Jelly</button></figure>
+			<figure><div class="stage" id="splash"><img data-painting alt=""><div class="lens" role="group" tabindex="0" aria-label="Draggable lens"></div></div><button class="label" data-about="splash">Water</button></figure>
+			<figure><div class="stage" id="swirl"><img data-painting alt=""><div class="lens" role="group" tabindex="0" aria-label="Draggable lens"></div></div><button class="label" data-about="swirl">Fluid inside</button></figure>
+			<figure><div class="stage" id="html"><div class="isobars" aria-hidden="true"></div><div class="lens" role="group" tabindex="0" aria-label="Draggable lens">drag me</div></div><button class="label" data-about="html">Over live HTML</button></figure>
 		</div>
 	</section>
 
-	<section id="reveal" data-chapter="Sticky &amp; reveal">
-		<h2>Sticky &amp; reveal</h2>
-		<div class="grid three">
-			<figure><div class="stage free" id="sticky">FLUID</div><button class="label" data-about="sticky">Sticky letters</button></figure>
-			<figure><div class="stage" id="veil"><img loading="lazy" src="./garden.webp" alt="The Garden of Earthly Delights, Hieronymus Bosch"></div><button class="label" data-about="veil">Reveal</button></figure>
-			<figure><div class="stage" id="damask"><img loading="lazy" src="./garden.webp" alt="The Garden of Earthly Delights, Hieronymus Bosch"></div><button class="label" data-about="damask">Reveal under a cover</button></figure>
-		</div>
-	</section>
-
-	<section id="distortion" data-chapter="Distortion">
-		<h2>Distortion</h2>
+	<section id="distortion">
+		<h2>Refraction</h2>
 		<div class="grid three">
 			<figure><canvas class="stage" id="warp" role="img" aria-label="The painting, bending with the flow"></canvas><button class="label" data-about="warp">Bends with the flow</button></figure>
 			<figure><canvas class="stage" id="wake" role="img" aria-label="The painting, carried along by the flow"></canvas><button class="label" data-about="wake">Carried by the flow</button></figure>
-			<figure><canvas class="stage" id="live"></canvas><button class="label" data-about="live">Live form under dye</button></figure>
+			<figure><div class="stage" id="live">
+				<form>
+					<label for="name">Your name</label>
+					<input id="name" name="name" autocomplete="off" placeholder="Ada Lovelace" maxlength="32" required>
+					<button type="submit">Say hello <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 8h11m-5-5 5 5-5 5"/></svg></button>
+					<output for="name"></output>
+				</form>
+				<canvas></canvas>
+			</div><button class="label" data-about="live">Live form under dye</button></figure>
 		</div>
 	</section>
 
-	<section id="paper" data-chapter="Ink &amp; water">
-		<h2>Ink &amp; water</h2>
+	<section id="paper">
+		<h2>Ink and light</h2>
 		<div class="grid wide">
-			<figure><div class="stage" id="sheet"><button>New sheet</button></div><button class="label" data-about="sheet">Paint with water and pigment</button></figure>
-			<figure><div class="stage" id="light"><h3>Light through water</h3><p>Move over this text: ripples gather light, and it stays easy to read.</p></div><button class="label" data-about="light">Light through water</button></figure>
+			<figure><div class="stage" id="sheet"><button class="pill"><span>New sheet</span></button></div><button class="label" data-about="sheet">Watercolour</button></figure>
+			<figure><button class="stage" id="light" type="button">
+				<svg width="44" height="38" viewBox="0 0 44 38" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+					<path d="M22 3C19 8 16 11 16 15a6 6 0 0 0 12 0c0-4-3-7-6-12Z"/>
+					<path d="M14 21c-8 5 12 8 17 3q2-1 0-3M10 19c-18 8 1 14 12 14s30-6 12-14" stroke-linecap="round"/>
+				</svg>
+				<span>Make a ripple</span>
+			</button><button class="label" data-about="light">Light through water</button></figure>
 			<figure><div class="stage free" id="enamel">Enamel</div><button class="label" data-about="enamel">Enamel letters</button></figure>
 		</div>
 	</section>
-	<footer><span>navier-stokes</span><span>After Stam (1999, 2003) and <a href="https://developer.nvidia.com/gpugems/gpugems/part-vi-beyond-triangles/chapter-38-fast-fluid-dynamics-simulation-gpu">Harris (GPU Gems, 2004)</a></span><span>MIT</span></footer>
+
+	<section id="reveal">
+		<h2>Type and masks</h2>
+		<div class="grid three">
+			<figure><div class="stage free" id="sticky">FLUID</div><button class="label" data-about="sticky">Sticky letters</button></figure>
+			<figure><div class="stage" id="veil"><img draggable="false" data-painting alt="The Garden of Earthly Delights, Hieronymus Bosch"></div><button class="label" data-about="veil">Reveal</button></figure>
+			<figure><div class="stage" id="damask"><img draggable="false" data-painting alt="The Garden of Earthly Delights, Hieronymus Bosch"></div><button class="label" data-about="damask">Reveal under a cover</button></figure>
+		</div>
+	</section>
+
+	<section id="looks">
+		<h2>Colour studies</h2>
+		<div class="grid three low"></div></section>
+
+	<section id="shapes">
+		<h2>Boundaries</h2>
+		<div class="grid three square"></div></section>
+
+	<section id="vessels">
+		<h2>In orbit</h2>
+		<div class="grid three round"></div></section>
+
+	<section id="scenes">
+		<h2>Flow lab</h2>
+		<div class="grid three">
+			<figure>
+				<div class="stage" id="stove">
+					<div class="hob">
+						<canvas id="flame" aria-hidden="true"></canvas>
+						<canvas id="thermal" role="img" aria-label="Convection in a pan heated from below"></canvas>
+						<svg viewBox="0 0 320 180" preserveAspectRatio="none" aria-hidden="true">
+							<path class="handles" d="M35 52H13Q5 52 9 63L13 71Q15 75 22 75H37M285 52H307Q315 52 311 63L307 71Q305 75 298 75H283"/>
+							<path class="pan" d="M30 17L41 134Q44 161 72 161H248Q276 161 279 134L290 17"/>
+							<path d="M26 17H294"/>
+						</svg>
+					</div>
+				</div>
+				<button class="label" data-about="thermal">Thermal convection</button>
+			</figure>
+		</div></section>
+
+	<footer><a href="https://github.com/tommyyzhao/navier-stokes">navier-stokes on GitHub</a><span>After Stam (1999, 2003) and <a href="https://developer.nvidia.com/gpugems/gpugems/part-vi-beyond-triangles/chapter-38-fast-fluid-dynamics-simulation-gpu">Harris (GPU Gems, 2004)</a></span><span>MIT</span></footer>
 </main>
 
 <div id="about" popover><header><strong></strong><button class="text" id="full">Full screen</button><button class="text" id="take">Copy code</button></header><p></p><pre></pre></div>
-<img id="art" src="./garden.webp" alt="" hidden><img id="tile" src="./damask.svg" alt="" hidden>
+<img loading="lazy" id="tile" src="./damask.svg" alt="" hidden>
 <script type="module" src="./main.ts"></script>
 </html>

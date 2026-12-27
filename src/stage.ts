@@ -6,49 +6,100 @@ const stages = new WeakMap<HTMLElement, Set<Stage<any>>>();
 /** The first effect on an element. */
 export const stageOf = (element: HTMLElement): Stage<any> | undefined => stages.get(element)?.values().next().value;
 const awake = new Set<Stage<any>>();
-const motion = () => matchMedia('(prefers-reduced-motion: reduce)');
+let preference: MediaQueryList;
+const motion = () => preference ??= matchMedia('(prefers-reduced-motion: reduce)');
 export const still = () => motion().matches;
 let ticking = 0, last = 0;
 /** Where compiling stops the page, effects are built one after another, so each shows as soon as it can: first those on screen. */
 const line: { seen(): boolean; begin(): Promise<void> }[] = [];
-let building = false;
+let building = false, contact = -Infinity;
 async function build() {
 	if (building) return;
 	building = true;
+	let first = true;
 	while (line.length) {
+		const start = performance.now();
 		await line.splice(Math.max(0, line.findIndex((x) => x.seen())), 1)[0].begin();
-		await new Promise((r) => setTimeout(r, 30)); // lets the page draw one before the next stops it again
+		// Let the first cold result move before another Metal compile stalls
+		// the GPU process. Reusing cached pipelines needs no artificial delay.
+		const cold = first && performance.now() - start > 200;
+		first = false;
+		if (line.length) {
+			const until = performance.now() + 1200;
+			if (cold) await new Promise((r) => setTimeout(r, 160));
+			// Postpone a blocking secondary compile during a drag. Cap the
+			// delay so a held control cannot starve a newly visible effect.
+			while (performance.now() < until && performance.now() - contact < 160)
+				await new Promise((r) => setTimeout(r, 80));
+		}
 	}
 	building = false;
 }
 
-/** One loop, one submit and one compute pass per frame for every effect on the page: each of those costs the browser more than a small fluid. */
-function tick(now: number) {
-	ticking = awake.size ? requestAnimationFrame(tick) : 0;
-	const dt = Math.min(1 / 30, Math.max(1e-3, (now - last) / 1000));
-	last = now;
-	if (!compiling.stops || !compiling.count) render([...awake], dt);
+// A press arriving between animation frames can bring the next submission
+// forward. Run after dispatch so all the listeners share it. If RAF wins the
+// race, cancel the task. Never advance the simulation twice in one interval.
+// Mobile queues can be several frames behind the pointer. Keep only one
+// automatic submission in flight and reserve a second slot for contact.
+// Explicit step() stays synchronous.
+let pending = 0, advanced = false, inFlight = 0, contactPending = false;
+export const pace = /Android/.test(globalThis.navigator?.userAgent ?? '');
+function available() {
+	inFlight--;
+	if (contactPending) direct();
+}
+export function direct() {
+	if (building) contact = performance.now();
+	if (!ticking) return;
+	contactPending = true;
+	if (inFlight >= 2 || pending || advanced) return;
+	pending = window.setTimeout(() => {
+		pending = 0;
+		if (awake.size && !document.hidden) advanced = draw(performance.now());
+	});
 }
 
-export function render(all: readonly Stage<any>[], dt: number) {
-	const stages = [...all].sort((a, b) => Number(Boolean(a.source)) - Number(Boolean(b.source))); // first what others look at
-	for (const g of new Set(stages.map((s) => s.gpu!))) {
-		const encoder = g.device.createCommandEncoder();
-		let pass: GPUComputePassEncoder | undefined;
-		const compute = () => (pass ??= encoder.beginComputePass()), ready = stages.filter((s) => s.gpu === g && s.solve(compute, dt));
-		if (!ready.length) continue;
-		const canvases = ready.map((s) => s.context!.getCurrentTexture().createView());
-		for (const s of ready) s.fresh = true;
-		ready.forEach((s, i) => s.paint(compute, canvases[i]));
-		pass?.end();
-		ready.forEach((s, i) => s.finish(encoder, canvases[i]));
-		g.device.queue.submit([encoder.finish()]);
-		for (const s of ready) s.fresh = false;
+function tick(now: number) {
+	ticking = awake.size ? requestAnimationFrame(tick) : 0;
+	if (pending) { clearTimeout(pending); pending = 0; }
+	if (ticking && !advanced) draw(now);
+	if (!ticking) contactPending = false;
+	advanced = false;
+}
+
+function draw(now: number) {
+	if (inFlight > +contactPending || (compiling.stops && compiling.count)) return false;
+	const dt = Math.min(1 / 30, Math.max(1e-3, (now - last) / 1000));
+	last = now;
+	contactPending = false;
+	const queue = render([...awake], dt);
+	if (pace && queue) {
+		inFlight++;
+		queue.onSubmittedWorkDone().then(available, available);
 	}
+	return true;
+}
+
+// Each call owns its list. All stages share the device, and device loss
+// removes them from awake before any can join again on its replacement.
+export function render(stages: Stage<any>[], dt: number) {
+	stages.sort((a, b) => Number(!!a.source) - Number(!!b.source));
+	const device = stages[0].gpu!.device, encoder = device.createCommandEncoder();
+	let pass: GPUComputePassEncoder | undefined;
+	const compute = () => (pass ??= encoder.beginComputePass()), ready = stages.filter((s) => s.solve(compute, dt));
+	if (!ready.length) return;
+	const canvases = ready.map((s) => s.context!.getCurrentTexture().createView());
+	for (const s of ready) s.fresh = true;
+	ready.forEach((s, i) => s.paint(compute, canvases[i]));
+	pass?.end();
+	ready.forEach((s, i) => s.finish(encoder, canvases[i]));
+	device.queue.submit([encoder.finish()]);
+	for (const s of ready) s.fresh = false;
+	return device.queue;
 }
 
 /** One canvas on the page: its size, visibility, GPU and life. Effects fill in what is on it. */
-export abstract class Stage<O extends { paused?: boolean }> {
+export abstract class Stage<O extends { paused?: boolean; maxDpr?: number }> {
 	gpu: Gpu | null = null;
 	context: GPUCanvasContext | null = null;
 	readonly canvas: HTMLCanvasElement;
@@ -61,7 +112,7 @@ export abstract class Stage<O extends { paused?: boolean }> {
 	fresh = false;
 	protected readonly stop = new AbortController();
 	protected gone = false;
-	private seen = true;
+	seen = true;
 	/** Its shaders and fields are being made, or are there. */
 	private begun = false;
 	/** It can be drawn, and its first frame has shown that. */
@@ -81,13 +132,13 @@ export abstract class Stage<O extends { paused?: boolean }> {
 	constructor(readonly element: HTMLElement, public options: O) {
 		this.canvas = element instanceof HTMLCanvasElement ? element : this.insert(element);
 		// Subclass fields exist only after this constructor returns.
-		this.ready = Promise.resolve().then(() => this.start()).catch((error) => { console.error('navier-stokes:', error); this.restore(); this.fallback(); return false; });
+		this.ready = Promise.resolve().then(() => this.start()).catch((error) => this.failed(error));
 	}
 
 	/** Creates what is drawn, for a canvas that already has its size. */
 	protected abstract build(gpu: Gpu): Promise<unknown>;
 	/** It is about to be drawn for the first time. */
-	protected first(): void {}
+	protected first(): number { return 0; }
 	/** The canvas has a new size. */
 	protected abstract resized(): void;
 	/** The settings changed. */
@@ -165,6 +216,26 @@ export abstract class Stage<O extends { paused?: boolean }> {
 		Object.assign(this.canvas.style, { position: 'absolute', left: `${-l}px`, top: `${-t}px`, width: `calc(100% + ${l + r}px)`, height: `calc(100% + ${t + d}px)`, maxWidth: 'none', pointerEvents: 'none', zIndex: this.over ? '1' : '-1' });
 	}
 
+	private failed(error: unknown) {
+		console.error('navier-stokes: this effect cannot be drawn.', error, this.element);
+		this.destroy();
+		return false;
+	}
+
+	// A device outlives most components. Its pending promise must not retain
+	// removed elements, their listeners or the GPU resources reachable from them.
+	private static watchDevice(g: Gpu, ref: WeakRef<Stage<any>>) {
+		void g.device.lost.then(({ reason }) => {
+			const s = ref.deref();
+			if (s?.gpu !== g || reason === 'destroyed') return;
+			awake.delete(s);
+			s.gpu = null;
+			s.built = s.tried = false;
+			s.shown.clear();
+			void s.start().catch((error) => s.failed(error));
+		});
+	}
+
 	private async start(): Promise<boolean> {
 		const g = await gpu(), { canvas } = this;
 		if (this.gone) return false;
@@ -180,31 +251,26 @@ export abstract class Stage<O extends { paused?: boolean }> {
 		this.gpu = g;
 		this.place();
 		this.context = canvas.getContext('webgpu')!;
-		void g.device.lost.then(({ reason }) => {
-			if (this.gone || reason === 'destroyed') return;
-			awake.delete(this);
-			this.gpu = null;
-			this.built = this.tried = false;
-			void this.start();
-		});
+		Stage.watchDevice(g, new WeakRef(this));
 		if (!this.observers.length) this.observe();
 		await this.near;
+		// Both destruction and device loss clear this.gpu, invalidating pending work.
 		const begin = async () => {
-			if (this.gone || this.gpu !== g) return;
+			if (this.gpu !== g) return;
 			if (!this.begun) this.listen({ signal: this.stop.signal, passive: true });
 			this.begun = true;
 			this.fit();
 			await this.build(g);
-			if (this.gone || this.gpu !== g) return;
+			if (this.gpu !== g) return;
 			this.built = true;
 			this.configure();
-			this.first();
 			// All effects share one submit, and one that is wrong would blank the others. So its first frame is a test, on its own.
 			g.device.pushErrorScope('validation');
-			render([this], 0);
-			const error = await g.device.popErrorScope().catch(() => null);
-			if (this.gone || this.gpu !== g) return;
-			if (error) { console.error('navier-stokes: this effect cannot be drawn.', error.message, this.element); this.built = false; return; }
+			let error: GPUError | null;
+			try { render([this], this.first()); }
+			finally { error = await g.device.popErrorScope().catch(() => null); }
+			if (this.gpu !== g) return;
+			if (error) throw new Error(error.message);
 			this.tried = true;
 			this.element.dataset.fluid = 'running';
 			this.wake(true);
@@ -220,7 +286,7 @@ export abstract class Stage<O extends { paused?: boolean }> {
 			// With an emulated screen, as in DevTools' device mode, Chrome gives CSS pixels here. The size is then worked out in fit().
 			const { width, height } = entry.contentRect, wrong = devicePixelRatio !== 1 && box && Math.abs(box.inlineSize - width) < 1 && Math.abs(box.blockSize - height) < 1;
 			this.size = box && !wrong ? [box.inlineSize, box.blockSize] : undefined;
-			if (this.gpu && this.fit() && this.begun) { this.resized(); this.wake(true); }
+			if (this.gpu && this.begun && this.fit()) { this.resized(); this.wake(true); }
 		});
 		// In a task of its own: the browser may be in the middle of telling others their size, and reports an error when someone new asks then.
 		setTimeout(() => { if (this.gone) return; try { size.observe(canvas, { box: 'device-pixel-content-box' }); } catch { size.observe(canvas); } });
@@ -235,7 +301,7 @@ export abstract class Stage<O extends { paused?: boolean }> {
 	/** Matches the drawing buffer to the canvas's device pixels. True when it changed. */
 	private fit(): boolean {
 		const { canvas } = this, ratio = devicePixelRatio || 1, limit = this.gpu!.device.limits.maxTextureDimension2D;
-		const [x, y] = this.size ?? [canvas.clientWidth * ratio, canvas.clientHeight * ratio], scale = this.scale(x, y);
+		const [x, y] = this.size ?? [canvas.clientWidth * ratio, canvas.clientHeight * ratio], scale = Math.min(this.scale(x, y), Math.max(0.5, this.options.maxDpr || ratio) / ratio);
 		const [w, h] = [x, y].map((v) => Math.min(limit, Math.max(1, Math.round(v * scale))));
 		if (canvas.width === w && canvas.height === h) return false;
 		canvas.width = w;
@@ -283,8 +349,8 @@ export abstract class Stage<O extends { paused?: boolean }> {
 		this.options = options;
 		if (!this.gpu) { if (this.element.dataset.fluid === 'unsupported') this.fallback(); return; }
 		this.place();
-		this.fit();
 		if (!this.begun) return;
+		this.fit();
 		this.changed();
 		this.wake(true);
 	}
@@ -296,6 +362,8 @@ export abstract class Stage<O extends { paused?: boolean }> {
 	keep(by: object) { this.owner = by; clearTimeout(this.expiry); }
 
 	private destroy() {
+		if (this.gone) return;
+		this.built = this.tried = false;
 		this.gone = true;
 		awake.delete(this);
 		stages.get(this.element)?.delete(this);
@@ -305,6 +373,7 @@ export abstract class Stage<O extends { paused?: boolean }> {
 		if (this.begun) this.clear();
 		this.arrive(); // lets go of a start that is still waiting
 		this.context?.unconfigure();
+		this.gpu = null;
 		this.restore();
 		delete this.element.dataset.fluid;
 	}
@@ -315,7 +384,7 @@ export function attachable<O extends { paused?: boolean }, S extends Stage<O>, X
 	const all = new Set<S>();
 	let latest: S | undefined, settle!: (ok: boolean) => void;
 	const ready = new Promise<boolean>((resolve) => (settle = resolve));
-	const release = (s: S) => { if (all.delete(s)) s.release(all); };
+	const release = (s: S) => { if (latest === s) latest = undefined; if (all.delete(s)) s.release(all); };
 	const mount = (element: HTMLElement | null) => {
 		if (!element) { if (latest) release(latest); return; } // React 18 and Vue say goodbye this way
 		const there = stages.get(element) ?? new Set(), known = [...there].find((s) => s instanceof Kind) as S | undefined, mine = known ?? new Kind(element, options);

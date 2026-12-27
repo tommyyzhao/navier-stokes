@@ -3,11 +3,11 @@ import type { Gpu } from './gpu.ts';
 import { DEFAULTS, isDye, wheel, type Dye, type FluidOptions, type Resolved, type Splat, type Vec2 } from './options.ts';
 import { resolve, type Shape } from './shape.ts';
 import { rgb } from './colour.ts';
-import { Sim, isHtml, isSharp, stirs, veilOf, type Push } from './sim.ts';
-import { Stage, attachable, render, still } from './stage.ts';
+import { Sim, isHtml, isSharp, jets, stirs, veilOf, type Push } from './sim.ts';
+import { Stage, attachable, direct, pace, render, still } from './stage.ts';
 import { paintStill } from './still.ts';
 
-export type { Background, Bursts, Dye, Edge, FluidOptions, PointerOptions, Source, Splat, Stick, Vec2, Veil } from './options.ts';
+export type { Background, Bursts, Dye, Edge, FluidGlass, FluidOptions, PointerOptions, Source, Splat, Stick, Vec2, Veil } from './options.ts';
 export type { Shape } from './shape.ts';
 export type { Attach } from './attach.ts';
 
@@ -19,19 +19,20 @@ export interface Fluid extends Attach<FluidOptions> {
 	embed(gpu: Gpu, width: number, height: number): Embedded;
 }
 /** @internal */
-export type Embedded = Pick<Sim, 'ready' | 'solve' | 'output' | 'destroy'>;
+export type Embedded = Pick<Sim, 'ready' | 'solve' | 'output' | 'blank' | 'destroy'>;
 
 class FluidStage extends Stage<FluidOptions> {
 	private sim: Sim | null = null;
 	private queue: Push[] = [];
-	private pointer = new Map<number, { at: Vec2; from: Vec2; hue: number; pressed: boolean }>();
+	private pointer = new Map<number, { at: Vec2; from: Vec2; hue: number; pressed: boolean; raw?: number; ended?: boolean }>();
 	/** Shapes that follow the page, as last drawn. */
 	private outline = '';
+	private scrolled = false;
 	private settled?: ReturnType<typeof setTimeout>;
 	/** Whether dye takes light away. */
 	private ink = false;
 
-	protected override scale(width: number, height: number) { return isSharp(this.options) ? 1 : Math.min(1, (this.options.detail ?? DEFAULTS.detail) / Math.min(width, height)); }
+	protected override scale(width: number, height: number) { return isSharp(this.options) ? 1 : Math.min(1, (this.options.detail || DEFAULTS.detail) / Math.min(width, height)); }
 	protected override get over() { return Boolean(this.options.veil); }
 	protected override fallback() { if (this.element === this.canvas) paintStill(this.canvas, this.resolved()); }
 
@@ -44,8 +45,10 @@ class FluidStage extends Stage<FluidOptions> {
 	}
 	protected override first() {
 		const early = this.queue;
-		this.reset();
+		this.reset(true);
 		this.queue.push(...early);
+		// Start with the opening dye visible even if the next shader stalls the clock.
+		return !this.options.paused && !still() && this.queue.length ? 1 / 60 : 0;
 	}
 	/** What the element itself has to change for the effect. */
 	private dress() {
@@ -64,8 +67,8 @@ class FluidStage extends Stage<FluidOptions> {
 
 	/** The options with shapes that name parts of the page replaced by what those look like now. */
 	private resolved(moving = false): Resolved {
-		const o = this.options, one = (s: Shape | readonly Shape[] | undefined) => s && (Array.isArray(s) ? s : [s as Shape]).map((x) => resolve(x, this.element, this.canvas));
-		const shape = one(o.shape), obstacles = one(o.obstacles), stick = o.stick && { ...o.stick, shape: one(o.stick.shape)! };
+		const o = this.options, one = (s: Shape | readonly Shape[] | undefined) => s && [s].flat().map((x) => resolve(x, this.element, this.canvas));
+		const shape = one(o.shape ?? (typeof o.glass === 'object' ? 'box' : undefined)), obstacles = one(o.obstacles), stick = o.stick && { ...o.stick, shape: one(o.stick.shape)! };
 		this.outline = JSON.stringify([shape, obstacles, stick]);
 		// Behind a page's own content the page shows through; letters start out in the colour they had.
 		const own = o.background === undefined && this.element !== this.canvas, letters = (own && o.shape === 'text' && getComputedStyle(this.element).color) || null; // '' outside the document
@@ -74,13 +77,14 @@ class FluidStage extends Stage<FluidOptions> {
 	}
 	/** Redraws shapes taken from the page when it has scrolled, reflowed or changed its text. */
 	private follow() {
-		if (!this.sim) return;
+		if (!this.sim || this.gone) return;
+		this.scrolled = false;
 		const old = this.outline, next = this.resolved(true);
 		if (this.outline === old) return;
 		this.sim.set(next, this.canvas.width, this.canvas.height);
 		this.wake(true);
 		clearTimeout(this.settled);
-		this.settled = setTimeout(() => { if (this.sim && !this.gone) this.changed(); }, 200);
+		this.settled = setTimeout(() => this.changed(), 200);
 	}
 
 	/** Lets an element inside the canvas be laid out, clicked and drawn under the dye. */
@@ -102,13 +106,30 @@ class FluidStage extends Stage<FluidOptions> {
 
 	protected override listen(on: AddEventListenerOptions & { signal: AbortSignal }) {
 		// On the window, so a background still reacts under the page's content.
+		// On Android the touch sample often arrives a frame ahead of the
+		// corresponding pointermove. Consume each sample just once.
+		if (pace) addEventListener('pointerrawupdate', (e) => this.move(e as PointerEvent, true), on);
 		addEventListener('pointermove', (e) => this.move(e), on);
 		addEventListener('pointerdown', (e) => this.press(e), on);
-		for (const end of ['pointerup', 'pointercancel'] as const) addEventListener(end, (e) => { if (e.pointerType !== 'mouse' || this.follows === 'drag') this.pointer.delete(e.pointerId); }, on);
+		addEventListener('pointerup', (e) => {
+			// A whole swipe can arrive in one task. Consume its last segment once.
+			const stroke = this.pointer.get(e.pointerId);
+			if (stroke && (e.pointerType !== 'mouse' || this.follows === 'drag')) {
+				if (stroke.from === stroke.at) this.pointer.delete(e.pointerId);
+				else stroke.ended = true;
+			}
+		}, on);
+		addEventListener('pointercancel', (e) => this.pointer.delete(e.pointerId), on);
 		document.documentElement.addEventListener('pointerleave', () => this.pointer.clear(), on);
 		let due = 0;
 		const later = () => { due ||= requestAnimationFrame(() => { due = 0; this.follow(); }); };
-		addEventListener('scroll', later, { ...on, capture: true });
+		addEventListener('scroll', () => {
+			const o = this.options;
+			// A sleeping, unpainted backdrop has no visible walls. Defer the
+			// layout reads, rasterisation and pressure rebuild until the next stroke.
+			if (!this.running && this.sim?.blank && o.obstacles && !isSharp(o) && !o.palette) this.scrolled = true;
+			else if (o.obstacles || o.shape || o.stick) later();
+		}, { ...on, capture: true });
 		addEventListener('resize', later, on);
 		document.fonts.addEventListener('loadingdone', later, on);
 		if (this.element === this.canvas) return;
@@ -117,33 +138,47 @@ class FluidStage extends Stage<FluidOptions> {
 		on.signal.addEventListener('abort', () => text.disconnect());
 	}
 
+	override wake(redraw = false) {
+		if (this.scrolled) this.follow();
+		super.wake(redraw);
+	}
+
 	private get follows() { const p = this.options.pointer ?? 'move'; return typeof p === 'object' ? p.on ?? 'move' : p; }
 	private get brush() { const p = this.options.pointer; return typeof p === 'object' ? p : {}; }
 
-	private move(e: PointerEvent) {
+	private move(e: PointerEvent, raw = false) {
 		const on = this.follows;
-		if (!on || !this.sim || this.options.paused || still() || (on === 'drag' && !e.buttons)) return;
-		const box = this.canvas.getBoundingClientRect(), old = this.pointer.get(e.pointerId);
+		if (!this.seen || !on || !this.sim || this.options.paused || ((raw || on === 'drag') && !e.buttons) || still()) return;
+		const old = this.pointer.get(e.pointerId);
+		if (old?.raw && e.timeStamp <= old.raw && e.type === 'pointermove') return;
+		const { exclude } = this.brush;
+		if (exclude && (e.target as Element).closest?.(exclude)) { this.pointer.delete(e.pointerId); return; }
+		const box = this.canvas.getBoundingClientRect();
 		const at: Vec2 = [(e.clientX - box.x) / box.width, (e.clientY - box.y) / box.height];
 		// A little margin lets strokes enter and leave cleanly.
 		if (Math.abs(at[0] - 0.5) > 0.6 || Math.abs(at[1] - 0.5) > 0.6) { this.pointer.delete(e.pointerId); return; }
-		if (!old) { this.pointer.set(e.pointerId, { at, from: at, hue: Math.random(), pressed: e.buttons > 0 }); return; }
+		if (!old || old.ended) { this.pointer.set(e.pointerId, { at, from: at, hue: this.sim.random('brush'), pressed: e.buttons > 0 }); return; }
+		if (raw) old.raw = e.timeStamp;
 		old.pressed = e.buttons > 0;
 		old.at = at;
 		this.wake();
+		if (e.buttons) direct();
 	}
 
 	/** A press leaves a swirl, so a click does something you can see. Not on top of a control, which has its own answer. */
 	private press(e: PointerEvent) {
-		if (e.button) return;
+		if (!this.seen || e.button || !this.sim || !this.follows || this.options.paused || still()) return;
 		const before = this.pointer.get(e.pointerId);
 		if (before) before.from = before.at; // a stroke starts here, not where the last one ended
 		this.move(e);
-		const s = this.pointer.get(e.pointerId), { radius = 0.035, force = 1 } = this.brush, turn = Math.random() * 2 * Math.PI;
-		if (!s || this.options.warp || (e.target as Element).closest?.('a, button, input, select, textarea, label, [contenteditable]')) return;
+		const s = this.pointer.get(e.pointerId);
+		const control = (e.target as Element).closest?.('a, button, input, select, textarea, label, [contenteditable]');
+		if (!s || this.options.warp || (control && control !== this.element)) return;
+		const { radius = 0.035, force = 1, heat } = this.brush, turn = this.sim.random('brush') * 2 * Math.PI;
 		s.from = s.at;
-		this.queue.push({ at: s.at, velocity: [1.2 * force * Math.cos(turn), 1.2 * force * Math.sin(turn)], dye: this.colour(s.hue), radius: radius * 1.6 });
+		this.queue.push({ at: s.at, velocity: [1.2 * force * Math.cos(turn), 1.2 * force * Math.sin(turn)], dye: this.colour(s.hue), heat, radius: radius * 1.6 });
 		this.wake();
+		direct();
 	}
 	/** What the pointer paints with, 0..1 through its colours. */
 	private colour(hue: number) {
@@ -151,11 +186,12 @@ class FluidStage extends Stage<FluidOptions> {
 		return all ? all[Math.floor(hue * all.length)] ?? undefined : wheel(hue, this.ink, 0.4);
 	}
 
-	/** One stroke each towards where the pointers are. The brush trails by some 20 ms: a mouse reports unevenly, or less often than the screen draws, and would jerk the fluid. */
+	/** One stroke each towards where the pointers are. Direct strokes reach the contact point. Hover eases over uneven mouse reports. */
 	private strokes(dt: number): Push[] {
 		const o = this.brush, aspect = this.canvas.width / this.canvas.height, out: Push[] = [];
-		for (const s of this.pointer.values()) {
-			const left = [s.at[0] - s.from[0], s.at[1] - s.from[1]], k = Math.hypot(...left) < 5e-4 ? 1 : 1 - Math.exp(-50 * dt), d: Vec2 = [left[0] * k, left[1] * k], length = Math.hypot(d[0] * aspect, d[1]);
+		for (const [id, s] of this.pointer) {
+			if (s.ended) this.pointer.delete(id);
+			const left = [s.at[0] - s.from[0], s.at[1] - s.from[1]], k = s.pressed || Math.hypot(...left) < 5e-4 ? 1 : 1 - Math.exp(-50 * dt), d: Vec2 = [left[0] * k, left[1] * k], length = Math.hypot(d[0] * aspect, d[1]);
 			if (!length) continue;
 			const from = s.from, to: Vec2 = k === 1 ? s.at : [from[0] + d[0], from[1] + d[1]];
 			const stirs = o.hover !== undefined && !s.pressed, radius = o.radius ?? 0.035, force = stirs ? o.hover! : o.force ?? 1;
@@ -170,14 +206,11 @@ class FluidStage extends Stage<FluidOptions> {
 
 	/** Takes in what happened since the last frame and moves the fluid. */
 	solve(compute: () => GPUComputePassEncoder, dt: number): boolean {
-		const { sim, options: o } = this;
-		if (!sim) return false;
+		const { sim } = this;
+		if (!sim || sim.compiling) return false;
 		if (!dt) return sim.solve(compute(), 0);
-		const strokes = this.strokes(dt);
-		if (sim.compiling) return false; // the queue waits, old strokes do not
-		const pushes = [...this.queue.splice(0, 32), ...strokes];
-		// ponytail: sleeps only once dye has faded out. A fluid with fade 0 runs while visible; add a GPU max-speed probe if that matters.
-		if (!o.sources?.length && !o.bursts && !o.particles && o.palette?.by !== 'speed' && !this.queue.length && !pushes.some(stirs) && sim.blank) this.sleep();
+		const pushes = [...this.queue.splice(0, 32), ...this.strokes(dt)];
+		if (!this.queue.length && !pushes.some(stirs) && sim.blank) this.sleep();
 		return sim.solve(compute(), dt, pushes);
 	}
 	override paint(compute: () => GPUComputePassEncoder, canvas: GPUTextureView) { this.sim!.paint(compute(), canvas); }
@@ -188,15 +221,17 @@ class FluidStage extends Stage<FluidOptions> {
 		this.wake();
 	}
 
-	reset() {
+	reset(opening = false) {
 		if (!this.sim) return;
-		this.sim.clear();
+		this.sim.clear(still());
+		if (!opening) this.pointer.clear();
 		const { splats, bursts, sources, fill, background } = this.options;
 		// A canvas that was told nothing opens with a few colours of its own instead of staying black.
-		const hello = () => Array.from({ length: 6 }, (_, i): Splat => { const a = (i * Math.PI) / 3; return { at: [0.5 + 0.3 * Math.cos(a), 0.5 + 0.3 * Math.sin(a)], velocity: [-2 * Math.sin(a), 2 * Math.cos(a)], dye: wheel(i / 6), radius: 0.08 }; });
+		const hello = () => jets({ every: 0, count: 6, radius: .08, orbit: { r: .3, speed: 2 } }, 1, 0);
 		this.queue = [...(splats ?? (bursts || sources || fill || background !== undefined || this.element !== this.canvas ? [] : hello()))];
 		// Reduced motion gets one settled still instead of an animation.
-		if (still()) for (let i = 0; i < 90; i++) this.step(1 / 60);
+		if (still() && (this.queue.length || sources?.length || bursts || fill || !this.sim.blank || this.options.particles || this.options.palette))
+			for (let i = 0; i < 90; i++) this.step(1 / 60);
 		this.wake(true);
 	}
 	protected override calm() { this.reset(); }
@@ -209,5 +244,9 @@ export function canDrawHtml(): boolean {
 
 /** Fluid on a canvas, or behind the content of any other element. */
 export function fluid(options: FluidOptions = {}): Fluid {
-	return attachable(FluidStage, options, (all) => ({ splat(...splats: Splat[]) { for (const s of all) s.splat(splats); }, reset() { for (const s of all) s.reset(); }, embed: (gpu: Gpu, width: number, height: number) => { const sim = new Sim(gpu, { ...options, embedded: true }, width, height); void sim.ready.then(() => sim.clear()); return sim; } }));
+	return attachable(FluidStage, options, (all) => ({
+		splat(...splats: Splat[]) { for (const s of all) s.splat(splats); },
+		reset() { for (const s of all) s.reset(); },
+		embed: (gpu: Gpu, width: number, height: number) => new Sim(gpu, { ...options, embedded: true }, width, height)
+	}));
 }

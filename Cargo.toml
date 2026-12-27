@@ -1,0 +1,27 @@
+[package]
+name = "navier-stokes"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+description = "Real-time 2D fluid simulation on wgpu with GPU-resident dye and velocity fields"
+repository = "https://github.com/tommyyzhao/navier-stokes"
+readme = "rust/README.md"
+keywords = ["fluid", "simulation", "wgpu", "webgpu", "wgsl"]
+categories = ["graphics", "simulation"]
+include = ["/rust/**/*.rs", "/rust/README.md", "/src/field.wgsl", "/src/solve.wgsl", "/LICENSE"]
+
+[lib]
+path = "rust/lib.rs"
+
+[[example]]
+name = "plume"
+path = "rust/examples/plume.rs"
+
+[dependencies]
+bytemuck = "1.23"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "metal", "dx12", "vulkan", "webgpu"] }
+
+[dev-dependencies]
+half = "2.7"
+pollster = "0.4"

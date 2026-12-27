@@ -8,7 +8,11 @@ const MOST = 640;
  * `unit` (8 or 16) cells. Finer than MOST coarse cells of 16 (about 320 on the short side of a laptop screen) is not possible.
  */
 export function gridSize(resolution: number, width: number, height: number) {
-	const short = Math.max(16, Math.min(resolution, width, height));
+	// A hidden element can have zero extent. NaN would make the shrinking
+	// search below run forever and block every surface on the page.
+	width = Number.isFinite(width) ? Math.max(1, width) : 1;
+	height = Number.isFinite(height) ? Math.max(1, height) : 1;
+	const short = Math.max(16, Math.min(resolution || 16, width, height));
 	for (let scale = short / Math.min(width, height); ; scale *= 0.95) {
 		for (const unit of [8, 16]) {
 			// ponytail: cells stop being square past 2048 of them, which takes a canvas 16 to 128 times longer than wide.
@@ -48,7 +52,11 @@ export function coarsen({ w, h, k }: Faces, by: number): Faces {
 	return { w: cw, h: ch, k: c };
 }
 
-export const pack = ({ k }: Faces) => Uint32Array.from({ length: k.length / 4 }, (_, i) => [0, 1, 2, 3].reduce((all, s) => all | (Math.round(k[i * 4 + s] * 64) << (s * 8)), 0) >>> 0);
+export function pack({ k }: Faces) {
+	const packed = new Uint32Array(k.length / 4);
+	for (let i = 0; i < k.length; i++) packed[i >> 2] |= Math.round(k[i] * 64) << ((i & 3) * 8);
+	return packed;
+}
 
 const solved = new Map<string, Float32Array<ArrayBuffer>>();
 

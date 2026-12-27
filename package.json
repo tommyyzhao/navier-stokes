@@ -1,6 +1,6 @@
 {
 	"name": "navier-stokes",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Real-time fluid for the web: backgrounds, titles, reveals, liquid buttons, watercolour. Any framework, WebGPU.",
 	"type": "module",
 	"license": "MIT",
@@ -31,8 +31,15 @@
 		"drag"
 	],
 	"sideEffects": false,
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"publishConfig": {
+		"access": "public"
+	},
 	"files": [
-		"dist"
+		"dist/*.js",
+		"dist/*.d.ts",
+		"CHANGELOG.md"
 	],
 	"exports": {
 		".": {
@@ -69,7 +76,10 @@
 		"check": "tsc --noEmit",
 		"demo": "bun build.ts && bun --port=4321 demo/index.html",
 		"test": "bun test test",
-		"prepublishOnly": "bun run check && bun run build && bun run test"
+		"check:demo": "tsc --ignoreConfig --noEmit --strict --allowImportingTsExtensions --target esnext --moduleResolution bundler --skipLibCheck demo/main.ts demo/assets.d.ts --types @webgpu/types bench/inlet-page.ts src/wgsl.d.ts",
+		"prepack": "bun run build",
+		"prepublishOnly": "bun run check && bun run test",
+		"release:check": "node scripts/release.mjs"
 	},
 	"devDependencies": {
 		"@types/react": "^19.3.4",

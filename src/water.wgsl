@@ -5,9 +5,9 @@ struct Look {
 	box: vec4f, lens: vec4f, was: vec4f, // centre, half size
 	wave: vec4f, // speed squared, pull back to rest, damping, share of a lens move that becomes a wave
 	fill: vec4f, ink: vec4f, // linear; strength of the light pattern, whether the liquid is dark in w
-	band: vec4f, // darkest and brightest allowed behind a label, relief of the letters, their softness
+	band: vec4f, // darkest and brightest allowed behind a label, relief of the letters, contact pressure
 	drag: vec4f, // where files hover, how much, how far along the walls it is felt
-	pushes: u32, labels: u32, pad: vec2f,
+	pushes: u32, labels: u32, pointer: vec2f,
 	push: array<vec4f, 8>, label: array<vec4f, 8>, // place, height, width; corners
 }
 @group(0) @binding(0) var<uniform> K: Look;
@@ -15,8 +15,8 @@ struct Look {
 @group(0) @binding(2) var<storage, read> old: array<vec2f>; // height and its speed
 @group(0) @binding(3) var<storage, read_write> now: array<vec2f>;
 @group(0) @binding(4) var out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(5) var field: texture_2d<f32>; // height, slope, how much a light ray bundle has spread
-@group(0) @binding(6) var letters: texture_2d<f32>; // r the letters, b the same blurred
+@group(0) @binding(5) var field: texture_2d<f32>; // slope in yz, height and ray spread in xw
+@group(0) @binding(6) var letters: texture_2d<f32>; // r the letters, g the same blurred
 @group(1) @binding(0) var canvas: texture_storage_2d<CANVAS, write>;
 override LOOK = 0; // 0 pool, 1 pattern of light on what lies below, 2 enamel letters
 
@@ -35,6 +35,16 @@ fn swell(p: vec2f, box: vec4f) -> vec3f { // the raised part over a chosen optio
 fn at(i: vec2i) -> i32 { return (i.y + HALO) * N + i.x + HALO; }
 fn flow(k: u32, c: i32, s: f32) -> f32 { let x = h[k][c]; return select(x - s, 0, x == WALL); } // waves bounce off walls
 
+// In enamel, h is deviation from the resting glaze and v is contact
+// pressure. Each face transfers the same amount in opposite directions.
+// Four neighbours can each draw at most a quarter of the donor's depth.
+fn transfer(k: u32, a: i32, b: i32) -> f32 {
+	let x = h[k][a]; let y = h[k][b];
+	if (y == WALL) { return 0.; }
+	let flux = min(.22, 48 * K.dt) * ((y + v[b]) - (x + v[a]));
+	return clamp(flux, -.25 * (K.band.z + x), .25 * (K.band.z + y));
+}
+
 @compute @workgroup_size(16, 16) fn waves(@builtin(workgroup_id) w: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) index: u32) {
 	let n = vec2i(K.grid); let corner = vec2i(w.xy) * 16;
 	for (var t = index; t < 784; t += 256) {
@@ -43,6 +53,10 @@ fn flow(k: u32, c: i32, s: f32) -> f32 { let x = h[k][c]; return select(x - s, 0
 		if (open) { if (LOOK == 2) { open = textureSampleLevel(letters, S, p / K.size, 0).r > .1; } else { open = rounded(p, K.box, K.radius).x < 0; } }
 		if (open) {
 			x = old[i.y * n.x + i.x];
+			if (LOOK == 2) {
+				let q = (p - K.pointer) / max(3., K.band.z);
+				x.y = 2.6 * K.band.z * K.band.w * exp(-.5 * dot(q, q));
+			}
 			if (K.wave.w > 0) { x.x -= K.wave.w * (swell(p, K.lens).x - swell(p, K.was).x); } // the liquid stays where it was while its resting shape moves on
 			for (var k = 0u; k < K.pushes; k++) { let s = K.push[k]; let d = p - s.xy; x.x += s.z * exp(-dot(d, d) / (2 * s.w * s.w)); }
 		}
@@ -54,6 +68,11 @@ fn flow(k: u32, c: i32, s: f32) -> f32 { let x = h[k][c]; return select(x - s, 0
 		for (var t = i32(index); t < side * side; t += 256) {
 			let c = at(vec2i(t % side, t / side) - reach); let s = h[k][c];
 			if (s == WALL) { h[1 - k][c] = WALL; continue; }
+			if (LOOK == 2) {
+				let delta = transfer(k, c, c - 1) + transfer(k, c, c + 1) + transfer(k, c, c - N) + transfer(k, c, c + N);
+				h[1 - k][c] = (s + delta) * exp(-K.dt * 8);
+				continue;
+			}
 			let spread = flow(k, c - 1, s) + flow(k, c + 1, s) + flow(k, c - N, s) + flow(k, c + N, s);
 			let speed = (v[c] + K.dt * (K.wave.x * spread / (K.cell * K.cell) - K.wave.y * s)) / (1 + K.dt * K.wave.z); v[c] = speed; h[1 - k][c] = s + K.dt * speed;
 		}
@@ -110,13 +129,16 @@ fn look(pixel: vec2f) -> vec4f {
 		return vec4f(select(vec3f(.05, .08, .16), vec3f(.8, .9, 1), dark > 0) * k, k);
 	}
 	if (LOOK == 2) {
-		let f = smoothField(p); let uv = p / K.size; let e = .75 / K.size; let t = textureSampleLevel(letters, S, uv, 0);
-		let rise = vec2f(textureSampleLevel(letters, S, uv + vec2f(e.x, 0), 0).b - textureSampleLevel(letters, S, uv - vec2f(e.x, 0), 0).b, textureSampleLevel(letters, S, uv + vec2f(0, e.y), 0).b - textureSampleLevel(letters, S, uv - vec2f(0, e.y), 0).b) / 1.5;
-		let slope = rise * K.band.z + f.yz; let n = normalize(vec3f(-slope.x, slope.y, 1)); let key = vec3f(-.472, .601, .644);
+		let uv = p / K.size;
+		let t = textureSampleLevel(letters, S, uv, 0);
+		if (t.r <= 0) { return vec4f(0); }
+		let f = smoothField(p); let e = .75 / K.size;
+		let rise = vec2f(textureSampleLevel(letters, S, uv + vec2f(e.x, 0), 0).g - textureSampleLevel(letters, S, uv - vec2f(e.x, 0), 0).g, textureSampleLevel(letters, S, uv + vec2f(0, e.y), 0).g - textureSampleLevel(letters, S, uv - vec2f(0, e.y), 0).g) / 1.5;
+		let slope = rise * K.band.z + f.yz * 1.25; let n = normalize(vec3f(-slope.x, slope.y, 1)); let key = vec3f(-.472, .601, .644);
 		let r = vec3f(2 * n.z * n.xy, 2 * n.z * n.z - 1); let q = r.xy / max(r.z, .05); let dk = q - key.xy / key.z; let fresnel = .04 + .96 * pow(max(1 - n.z, 0), 5);
-		let hollow = 1 - .6 * smoothstep(.62, .2, t.b); // the foot of the letter sees less of the room
+		let hollow = (1 - .6 * smoothstep(.62, .2, t.g)) * clamp(1 + .55 * f.x / max(.1, K.band.z), .45, 1.3); // the foot of the letter sees less of the room
 		let room = mix(mix(vec3f(.12, .13, .15), vec3f(.004, .005, .008), dark), mix(vec3f(.9, .92, .96), vec3f(.14, .15, .19), dark), smoothstep(-.8, .8, q.y)) + vec3f(1, .98, .95) * 4.7 * exp(-2 * dot(dk, dk));
-		let steep = length(slope); let lip = exp(-pow((t.b - .62) / .1, 2)) * pow(max(dot(n.xy, normalize(key.xy)) / max(length(n.xy), 1e-4), 0), 2) * smoothstep(.05, .4, steep);
+		let steep = length(slope); let lip = exp(-pow((t.g - .62) / .1, 2)) * pow(max(dot(n.xy, normalize(key.xy)) / max(length(n.xy), 1e-4), 0), 2) * smoothstep(.05, .4, steep);
 		var c = K.ink.rgb * (.12 + .88 * max(dot(n, key), 0) / key.z) * hollow * (1 - fresnel) + room * fresnel * hollow + mix(.32, .9, dark) * lip * hollow;
 		let l = luminance(c); if (l > K.band.y) { c *= K.band.y / l; } if (l < K.band.x) { c = mix(c, vec3f(1), (K.band.x - l) / max(1 - l, 1e-4)); }
 		return vec4f(encode(c, pixel) * t.r, t.r);

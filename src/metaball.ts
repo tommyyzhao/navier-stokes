@@ -1,20 +1,20 @@
 import type { Attach } from './attach.ts';
 import type { Embedded, Fluid } from './index.ts';
 import { luminance, onDark, rgb } from './colour.ts';
-import { Drops, type Body, type Box, type Material } from './drops.ts';
+import { Drops, outside, type Body, type Box, type Material } from './drops.ts';
 import { isLarge, type Gpu, type Job } from './gpu.ts';
 import source from './metaball.wgsl';
 import type { Push } from './sim.ts';
-import { rasterize, resolve } from './shape.ts';
+import { letterMask } from './shape.ts';
 import { point, release, settle } from './soft.ts';
-import { Stage, attachable, stageOf, still } from './stage.ts';
+import { Stage, attachable, direct, stageOf, still } from './stage.ts';
 
 export type { Material } from './drops.ts';
 export type { Attach } from './attach.ts';
 
 export interface MetaballOptions {
 	look?: 'glass' | 'mercury' | 'gel';
-	/** How it moves. */
+	/** How it moves. Defaults to mercury for the mercury look, water otherwise. */
 	material?: Material;
 	/** The surface reaches for the pointer, or shrinks from it. */
 	pointer?: 'pull' | 'push' | false;
@@ -46,9 +46,11 @@ export interface MetaballOptions {
 	rim?: number;
 	bend?: number;
 	fringe?: number;
+	/** Minimum glass opacity behind a label, 0..1. */
+	opacity?: number;
 	/** Room for drops around the element, CSS px. */
 	bleed?: number;
-	/** A fluid that moves inside the body: `fluid({ resolution: 48, detail: 96 })`. */
+	/** An embedded fluid. Moving across the surface adds the accent dye. Dragging stirs the liquid by inertia. `fluid({ resolution: 48, detail: 96 })`. */
 	inside?: Fluid;
 	/** Presses the element's text into the metal, with the `mercury` look. */
 	emboss?: boolean;
@@ -56,6 +58,8 @@ export interface MetaballOptions {
 	onbreak?: (drops: number) => void;
 	/** Stop the clock. `step()` still works. */
 	paused?: boolean;
+	/** Upper bound on canvas pixels per CSS pixel. Defaults to the display density. */
+	maxDpr?: number;
 }
 
 const LOOKS = { glass: 0, mercury: 1, gel: 2 }, MOST = 12, HEAD = 24, BODY = 28, DROPS = HEAD + MOST * BODY, FLOATS = DROPS + MOST * 8;
@@ -73,10 +77,11 @@ class MetaballStage extends Stage<MetaballOptions> {
 	private uniform!: GPUBuffer;
 	private label!: GPUTexture;
 	private inner?: Embedded;
+	private filling?: Fluid;
 	private blank!: GPUTexture;
 	private elements: HTMLElement[] = [];
 	private seenAt = 0;
-	private hue = 0;
+	private dipped: Drops['pointer'] = null;
 	/** The picture behind the glass, and what it was made from. */
 	private scene!: GPUTexture;
 	private drawn = '';
@@ -94,10 +99,10 @@ class MetaballStage extends Stage<MetaballOptions> {
 	private get free() { return Boolean(this.options.drag && this.options.bodies); }
 	private forces() {
 		const o = this.options, { clientWidth: w, clientHeight: h } = this.canvas;
-		return { room: this.free ? [w, h] as const : null, momentum: o.momentum ?? 1, material: o.material ?? 'water', pointer: o.pointer ?? 'pull', strength: o.strength ?? 1, breaks: o.breaks ?? true, gravity: o.gravity ?? 0, reach: this.free ? 50 : Math.max(16, this.around - 6) } as const;
+		return { room: this.free ? [w, h] as const : null, momentum: o.momentum ?? 1, material: o.material ?? (o.look === 'mercury' ? 'mercury' : 'water'), pointer: o.pointer ?? 'pull', strength: o.strength ?? 1, breaks: o.breaks ?? true, gravity: o.gravity ?? 0, reach: this.free ? 50 : Math.max(16, this.around - 6) } as const;
 	}
 	/** By the size at rest: while drops fly there is no time to wait for another shader. */
-	protected override get large() { const [l, t, r, b] = this.wide, k = devicePixelRatio; return Boolean(this.source) || isLarge(this.canvas.width - (l + r) * k, this.canvas.height - (t + b) * k); }
+	protected override get large() { const [l, t, r, b] = this.wide, k = this.density; return Boolean(this.source) || isLarge(this.canvas.width - (l + r) * k, this.canvas.height - (t + b) * k); }
 	private get self() { return !this.options.bodies; }
 	private widen() {
 		const { drops, wide, around, data } = this, on = !this.free && drops.free.length > 0;
@@ -114,13 +119,12 @@ class MetaballStage extends Stage<MetaballOptions> {
 	protected async build(gpu: Gpu) {
 		const { device } = gpu, U = GPUBufferUsage;
 		this.drops ??= new Drops(this.forces());
+		this.inner = undefined; // an embedded simulation belongs to the previous device
 		this.uniform = device.createBuffer({ size: FLOATS * 4, usage: U.UNIFORM | U.COPY_DST });
 		this.blank = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING });
 		this.texture(1, 1);
 		this.drawn = '';
 		await this.prepare();
-		await this.inner?.ready;
-		if ((this.self || this.free) && !this.gone) for (const e of this.elements) for (const [k, v] of [['background', 'transparent'], ['border-color', 'transparent'], ['box-shadow', 'none'], ['backdrop-filter', 'none'], ['overflow', 'visible']]) this.style(e, k, v); // not before there is something to show instead
 	}
 	protected clear() {
 		this.uniform.destroy(); this.blank.destroy(); this.scene.destroy(); this.label?.destroy(); this.inner?.destroy();
@@ -149,15 +153,20 @@ class MetaballStage extends Stage<MetaballOptions> {
 		this.watch(live ?? null);
 		if (live) return place;
 		const [x, y] = e instanceof HTMLImageElement ? [e.naturalWidth, e.naturalHeight] : [(e as HTMLCanvasElement).width, (e as HTMLCanvasElement).height];
-		if (!r.width || !x || !y) return null; // milky until there is something to see through it
-		const [w, h] = [r.width, r.height].map((x) => Math.max(1, Math.min(4096, Math.round(x * this.density)))), key = [(e as HTMLImageElement).currentSrc, w, h].join();
+		if (!r.width || !r.height || !x || !y) return null; // milky until there is something to see through it
+		const { objectFit: fit, objectPosition } = getComputedStyle(e);
+		const [w, h] = [r.width, r.height].map((x) => Math.max(1, Math.min(4096, Math.round(x * this.density)))), key = [(e as HTMLImageElement).currentSrc, w, h, fit, objectPosition].join();
 		if (key === this.drawn && e instanceof HTMLImageElement) return place;
 		this.drawn = key;
 		// ponytail: a plain canvas is read once per layout; copy it every frame if anyone puts glass on an animated one that is not ours.
-		const c = new OffscreenCanvas(w, h).getContext('2d')!, fit = getComputedStyle(e).objectFit;
+		const c = new OffscreenCanvas(w, h).getContext('2d')!;
 		const k = fit === 'cover' ? Math.max(w / x, h / y) : fit === 'contain' ? Math.min(w / x, h / y) : 0, [dw, dh] = k ? [x * k, y * k] : [w, h];
 		c.imageSmoothingQuality = 'high';
-		c.drawImage(e as HTMLImageElement, (w - dw) / 2, (h - dh) / 2, dw, dh);
+		// Match the visible crop, including when different lenses sample
+		// different regions of a single photograph.
+		const [left, top] = objectPosition.includes('(') ? [] : objectPosition.split(' ');
+		const inset = (pos: string, gap: number, scale: number) => pos?.endsWith('%') ? gap * parseFloat(pos) / 100 : pos?.endsWith('px') ? parseFloat(pos) * scale : gap / 2;
+		c.drawImage(e as HTMLImageElement, inset(left, w - dw, w / r.width), inset(top, h - dh, h / r.height), dw, dh);
 		this.texture(w, h);
 		this.gpu!.device.queue.copyExternalImageToTexture({ source: c.canvas }, { texture: this.scene, premultipliedAlpha: true }, [w, h]);
 		return place;
@@ -195,20 +204,27 @@ class MetaballStage extends Stage<MetaballOptions> {
 		const look = o.look ?? 'glass', emboss = look === 'mercury' && (o.emboss ?? true) && !o.inside && Boolean(this.element.textContent?.trim());
 		this.label?.destroy();
 		this.inked = this.wide;
-		const size: [number, number] = emboss ? [canvas.width, canvas.height] : [1, 1], text = emboss ? resolve('text', this.element, canvas) : null;
+		const size: [number, number] = emboss ? [canvas.width, canvas.height] : [1, 1];
 		this.label = device.createTexture({ size, format: 'rg8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
-		if (text) device.queue.copyExternalImageToTexture({ source: rasterize(...size, text, null, text, { soft: 3 * this.density }) }, { texture: this.label, premultipliedAlpha: true }, size);
+		if (emboss) device.queue.copyExternalImageToTexture({ source: letterMask(this.element, canvas, 1.65 * this.density) }, { texture: this.label, premultipliedAlpha: true }, size);
 		this.shown.clear();
 		const own = this.self ? this.own() : undefined;
 		this.data.set([wide, high, this.density, Number(o.dark ?? (this.self && look !== 'mercury' ? luminance(rgb(getComputedStyle(this.element).color)) > 0.4 : onDark(this.element))), ...rgb(o.accent ?? own ?? ACCENTS[look]), Number(!o.accent && Boolean(own)), 0, 0, Number(emboss), this.self ? 0.01 : 26]);
 		const place = look === 'glass' ? this.backdrop() : null;
-		this.data.set([o.rim ?? 22, o.bend ?? 1.4, 0.34 * (o.fringe ?? 0.4), 0, ...(place ?? [0, 0, 1, 1])], 16);
+		this.data.set([o.rim ?? 22, o.bend ?? 1.4, 0.34 * (o.fringe ?? 0.4), o.opacity ?? 0, ...(place ?? [0, 0, 1, 1])], 16);
 		const [first] = drops.bodies;
+		if (this.filling !== o.inside) {
+			this.inner?.destroy();
+			this.inner = undefined;
+			this.filling = o.inside;
+		}
 		if (o.inside && first && !this.inner) this.inner = o.inside.embed(gpu!, Math.round(first.w * 2.24 * this.density), Math.round(first.h * 2.24 * this.density));
 		const painter = gpu!.painter(this.large, source, [0, 1, 2, 3, 4], { LOOK: place ? 4 : o.inside ? 3 : LOOKS[look], DYE: Number(Boolean(o.inside)), SOFT: Number(this.free) });
-		await painter.ready;
+		await Promise.all([painter.ready, this.inner?.ready]);
 		if (this.gone) return;
 		if (turn !== this.turn) return this.latest;
+		// A new body can join a running group after its first build.
+		if (this.self || this.free) for (const e of this.elements) for (const [k, v] of [['background', 'transparent'], ['border-color', 'transparent'], ['box-shadow', 'none'], ['backdrop-filter', 'none'], ['overflow', 'visible']]) this.style(e, k, v);
 		this.style(this.element, '-webkit-text-fill-color', emboss ? 'transparent' : null);
 		this.painter = painter;
 		this.shown.clear();
@@ -221,11 +237,12 @@ class MetaballStage extends Stage<MetaballOptions> {
 		addEventListener('pointermove', (e) => this.move(e), on);
 		addEventListener('scroll', () => { if (this.drops.pointer) { this.drops.pointer = null; this.wake(); } }, { ...on, capture: true }); // the page moved away from under it
 		addEventListener('pointerdown', (e) => {
+			if (!this.seen) return;
 			const { x, y } = this.at(e);
 			if (this.free) this.hold(e, x, y);
-			if (still()) return;
-			this.drops.press(x, y);
+			if (still() || !this.drops.press(x, y)) return;
 			this.wake();
+			direct();
 		}, on);
 		document.documentElement.addEventListener('pointerleave', () => { this.drops.pointer = null; this.wake(); }, on);
 		for (const end of ['pointerup', 'pointercancel'] as const) addEventListener(end, (e) => { if (e.pointerType !== 'mouse') { this.drops.pointer = null; this.wake(); } }, on);
@@ -264,6 +281,7 @@ class MetaballStage extends Stage<MetaballOptions> {
 			if (soft.held) Object.assign(soft.held, { x: now[0], y: now[1], at: m.timeStamp });
 			if (still()) { soft.c[0] = start[0] + now[0]; soft.c[1] = start[1] + now[1]; this.confine(i); }
 			this.wake(still());
+			if (!still()) direct();
 		}, on);
 		for (const end of ['pointerup', 'pointercancel'] as const) addEventListener(end, (u) => {
 			if (u.pointerId !== e.pointerId) return;
@@ -284,11 +302,11 @@ class MetaballStage extends Stage<MetaballOptions> {
 	}
 
 	private nearest(e: PointerEvent) {
-		if (e !== asked) { asked = e; let least = Infinity; for (const s of reaching) { const r = s.element.getBoundingClientRect(), d = Math.hypot(Math.max(r.left - e.clientX, 0, e.clientX - r.right), Math.max(r.top - e.clientY, 0, e.clientY - r.bottom)); if (d < least) { least = d; answers = s; } } }
+		if (e !== asked) { asked = e; let least = Infinity; for (const s of reaching) { if (!s.seen) continue; const r = s.element.getBoundingClientRect(), d = Math.hypot(Math.max(r.left - e.clientX, 0, e.clientX - r.right), Math.max(r.top - e.clientY, 0, e.clientY - r.bottom)); if (d < least) { least = d; answers = s; } } }
 		return answers === this;
 	}
 	private move(e: PointerEvent) {
-		if (this.options.pointer === false || still() || !this.drops) return;
+		if (!this.seen || this.options.pointer === false || still() || !this.drops) return;
 		const { x, y } = this.at(e), { drops } = this, old = drops.pointer, dt = Math.max(1, e.timeStamp - this.seenAt) / 1000, w = this.canvas.clientWidth, h = this.canvas.clientHeight;
 		this.seenAt = e.timeStamp;
 		// One pointer pulls one thing: among neighbours the nearest, and nothing that is switched off.
@@ -311,16 +329,15 @@ class MetaballStage extends Stage<MetaballOptions> {
 	solve(compute: () => GPUComputePassEncoder, dt: number): boolean {
 		const { drops, data, options: o, inner } = this;
 		if (!this.painter) return false;
+		const moving = dt && drops.step(dt);
 		if (dt) {
-			const moving = drops.step(dt);
 			if (drops.broken) { const n = drops.broken; drops.broken = 0; o.onbreak?.(n); }
 			this.widen();
-			if (!moving && !inner) this.sleep();
-			this.stir(dt);
 		} else if (still()) drops.rest();
 		const { bodies, free, tip, pointer } = drops, [w, h] = data, { c = [] } = this.free ? bodies[0]?.soft ?? {} : {}, lean = Math.max(24, bodies[0]?.w ?? 0, bodies[0]?.h ?? 0), first = bodies[0];
 		if (pointer && first) { data[8] = Math.max(-1.2, Math.min(1.2, (pointer.x - first.x) / lean)) * drops.hover; data[9] = -Math.max(-1.2, Math.min(1.2, (pointer.y - first.y) / lean)) * drops.hover; }
 		const all = [...(tip.r > 0.05 && Math.abs(tip.k) > 0.05 ? [tip] : []), ...free];
+		if (dt && this.source) this.stir(dt, all);
 		new Uint32Array(data.buffer).set([bodies.length, Math.min(all.length, MOST)], 12);
 		if (first) data.set([first.dx + (c[0] ?? 0) + this.wide[0] - this.inked[0], first.dy + (c[1] ?? 0) + this.wide[1] - this.inked[1]], 14);
 		bodies.forEach((b, i) => {
@@ -331,14 +348,28 @@ class MetaballStage extends Stage<MetaballOptions> {
 		});
 		all.slice(0, MOST).forEach((d, i) => {
 			const fade = this.free ? 1 : Math.min(1, Math.max(0, Math.min(d.x, d.y, w - d.x, h - d.y) / 40)); // where the canvas does end, at the edge of the page, they shrink instead of being cut
-			data.set([d.x, d.y, d.r * (d === tip ? 1 : fade), d.k, d === tip ? 0 : d.vx, d === tip ? 0 : d.vy, 0, 0], DROPS + i * 8);
+			data.set([d.x, d.y, d.r * (d === tip ? 1 : fade), d.k, d === tip ? 0 : d.vx, d === tip ? 0 : d.vy, Number(drops.forces.material === 'mercury'), 0], DROPS + i * 8);
 		});
 		this.gpu!.device.queue.writeBuffer(this.uniform, 0, data);
 		if (inner) {
-			const p = pointer, near = p && !this.free && first && Math.abs(p.x - first.x) < first.w && Math.abs(p.y - first.y) < first.h;
-			this.hue += dt;
-			inner.solve(compute(), dt, near && dt && Math.hypot(p.vx, p.vy) > 5 ? [{ at: [(p.x - first.x) / (first.w * 2.24) + 0.5, (p.y - first.y) / (first.h * 2.24) + 0.5], velocity: [p.vx / (first.h * 2.24), p.vy / (first.h * 2.24)], velocityBlend: 0.6, dye: rgb(o.accent ?? '#4a8cff').map((x) => x * 0.3) as unknown as [number, number, number], radius: 0.12 }] : dt && first ? this.slosh(first) : []);
+			const pushes = dt && first ? this.slosh(first) : [];
+			// Inject once per input sample. A held body already supplies inertia
+			// through slosh, and a stationary pointer supplies no more dye.
+			if (dt && pointer && pointer !== this.dipped && first) {
+				this.dipped = pointer;
+				const { x, y, vx, vy } = pointer, { w, h, soft } = first;
+				if (!soft.held && outside(first, x, y)[0] <= 0) {
+					const k = 1 / Math.max(h * 2.24, Math.hypot(vx, vy) / 4);
+					pushes.push({
+						at: [.5 + (x - first.x - first.dx) / (2.24 * w), .5 + (y - first.y - first.dy) / (2.24 * h)],
+						velocity: [vx * k, vy * k], velocityBlend: .6, radius: .09,
+						dye: rgb(o.accent ?? '#4a8cff').map((v) => v * .42) as [number, number, number]
+					});
+				}
+			}
+			inner.solve(compute(), dt, pushes);
 		}
+		if (dt && !moving && (!inner || inner.blank)) this.sleep();
 		return true;
 	}
 
@@ -349,15 +380,25 @@ class MetaballStage extends Stage<MetaballOptions> {
 		return [-0.5, 0.5].map((side) => ({ at: [0.5 + ((held?.s ?? 0) * 0.3 + side * 0.4) / 1.12, 0.5 + (side * h * 0.5) / high], velocity: [(-x / high) * (0.5 + side), (-y / high) * (0.5 - side)], radius: 0.16 * Math.sqrt(w / h) }));
 	}
 	/** What floats on a live fluid is a solid body in it: it pushes the fluid out of its way and leaves a wake, and at rest the fluid flows around it. */
-	private stir(dt: number) {
+	private stir(dt: number, drops: Drops['free']) {
 		const to = this.source as (Stage<any> & { splat?(all: readonly Push[]): void }) | null, [x, y, w, h] = this.data.subarray(20, 24);
-		if (!to?.splat) return;
-		const all = this.drops.bodies.flatMap((b): Push[] => {
-			const { v } = b.soft, speed = Math.hypot(v[0], v[1]), R = Math.min(b.w, b.h), s = 1 - R / b.w, t = 1 - R / b.h;
-			if (speed < 4 && !to.running) return [];
-			const [from, at] = [-1, 1].map((k) => { const p = point(b, k * s, k * t); return [(p[0] - x) / w, (p[1] - y) / h] as const; });
-			return [{ from, at, velocity: speed < 4 ? [0, 0] : [v[0] / h, v[1] / h], velocityBlend: GRIP * dt, amount: dt * 60 * Math.min(1, speed / 400), radius: R / Math.sqrt(w * h), solid: !to.options.warp }];
-		});
+		if (!to?.splat || !w || !h) return;
+		const all: Push[] = [], uv = ([i, j]: number[], dx = 0, dy = 0) => [(i + dx - x) / w, (j + dy - y) / h] as const;
+		const push = (at: Push['at'], from: Push['at'], r: number, vx: number, vy: number) => {
+			const speed = Math.hypot(vx, vy);
+			if (speed < 4 && !to.running) return;
+			all.push({ from, at, velocity: speed < 4 ? [0, 0] : [vx / h, vy / h], velocityBlend: GRIP * dt, amount: dt * 60 * Math.min(1, speed / 400), radius: r / Math.sqrt(w * h), solid: !to.options.warp });
+		};
+		for (const b of this.drops.bodies) {
+			const { v } = b.soft, R = Math.min(b.w, b.h), s = 1 - R / b.w, t = 1 - R / b.h;
+			push(uv(point(b, s, t), b.dx, b.dy), uv(point(b, -s, -t), b.dx, b.dy), R, v[0] + b.vx, v[1] + b.vy);
+		}
+		// Sweep the exposed tip and loose beads, including their flight back
+		// to the lens. A pointer crossing bare water supplies no impulse.
+		for (const d of drops) {
+			if (d.k < 0 || d.r < 1 || this.drops.bodies.some(b => outside(b, d.x, d.y)[0] < -d.r)) continue;
+			push(uv([d.x, d.y]), uv([d.x - dt * d.vx, d.y - dt * d.vy]), d.r, d.vx, d.vy);
+		}
 		if (all.length) to.splat(all);
 	}
 

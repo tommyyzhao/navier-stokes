@@ -37,6 +37,9 @@ export interface Bursts extends Partial<Omit<Splat, 'dye'>> {
 	every: number;
 	/** Splats per burst. */
 	count?: number;
+	/** Evenly spaced jets around `at` (default centre). Radius in canvas heights,
+	 * tangential speed in heights/s, positive clockwise. Replaces `from` and `velocity`. */
+	orbit?: { r: number; speed: number };
 	/** Colours to pick from. */
 	dyes?: readonly Dye[];
 }
@@ -65,6 +68,8 @@ export interface Stick {
 export interface PointerOptions {
 	/** React to any movement, or only while pressed. */
 	on?: 'move' | 'drag';
+	/** Ignore strokes over these elements, for instance controls over a backdrop. */
+	exclude?: string;
 	/** Force while not pressed, when that should only stir, more gently, and paint nothing. */
 	hover?: number;
 	/** One colour, several to cycle through, or null to stir without painting. Default: a slow, soft rainbow. */
@@ -76,8 +81,19 @@ export interface PointerOptions {
 	heat?: number;
 }
 
+export interface FluidGlass {
+	/** Width of the rounded bevel, in short sides of the canvas. Default 0.09, maximum 0.25. */
+	thickness?: number;
+	/** Scattering radius in short sides. Default 0.02, maximum 0.1. Zero keeps the dye clear. */
+	frost?: number;
+	/** How strongly the edge bends the fluid, 0..1. Default 0.6. */
+	refraction?: number;
+	/** Strength of the two reflected lights, 0..1. Default 0.55. */
+	reflectivity?: number;
+}
+
 export interface FluidOptions {
-	/** Same seed, same steps, same GPU: same picture. */
+	/** Unsigned 32-bit seed. reset() rewinds bursts and pointer colours. Repeat with the same GPU, size, inputs and steps. */
 	seed?: number;
 	/** Simulation cells along the short side. */
 	resolution?: number;
@@ -99,7 +115,12 @@ export interface FluidOptions {
 	/** Random gusts: strength in heights/s², eddy size in heights, seconds between changes. */
 	turbulence?: { strength: number; size?: number; period?: number } | null;
 	/** Hot fluid rises: lift in heights/s² per unit of `heat`, and how fast it cools, per second. */
-	heat?: { lift: number; cooling?: number } | null;
+	heat?: {
+		lift: number;
+		cooling?: number;
+		/** Glowing dye, like salts in a flame. Heat 1 is fully excited, 0 is cold. Off with palette, ink, veil and warp. */
+		emission?: boolean;
+	} | null;
 	/** Constant acceleration, heights/s². */
 	force?: Vec2;
 	/** How fast dye disappears, per second. */
@@ -118,7 +139,17 @@ export interface FluidOptions {
 	drain?: Partial<Record<Edge, { width: number; keep: number }>>;
 
 	/** Marbling that covers everything, below the dye. Stirring folds it but never mixes its colours. */
-	fill?: { colors: readonly Dye[]; /** Size of the folds in heights. */ scale?: number; /** Initial motion, heights/s. */ stir?: number; /** How fast it finds its way back when left alone, per second. Default 0.12. */ heal?: number } | null;
+	fill?: {
+		colors: readonly Dye[];
+		/** Size of the folds in heights. */
+		scale?: number;
+		/** Initial motion, heights/s. */
+		stir?: number;
+		/** How fast it finds its way back when left alone, per second. Default 0.12. */
+		heal?: number;
+		/** Seconds to develop from the background colour as the opening exposure falls exponentially. */
+		develop?: number;
+	} | null;
 	/** Painted once at the start. A canvas that gets no dye from anywhere and no background opens with a few colours of its own. */
 	splats?: readonly Splat[];
 	sources?: readonly Source[];
@@ -129,6 +160,8 @@ export interface FluidOptions {
 	pointer?: 'move' | 'drag' | false | PointerOptions;
 	/** Stop the clock. `step()` still works. */
 	paused?: boolean;
+	/** Upper bound on canvas pixels per CSS pixel. Defaults to the display density. */
+	maxDpr?: number;
 
 	/**
 	 * What lies under the dye: a CSS colour, null for a transparent canvas, a loaded picture, or an element inside
@@ -150,8 +183,8 @@ export interface FluidOptions {
 	palette?: { by: 'dye' | 'heat' | 'speed'; colors: readonly Dye[]; range?: Vec2 } | null;
 	/** Dye absorbs light like ink on paper, so yellow over blue is green. Meant for light backgrounds. */
 	ink?: boolean;
-	/** Puts the shape behind thick glass, 0..1: bent edges and a highlight. */
-	glass?: number;
+	/** 0..1 for simple edge refraction, or a frosted casing with independent optics. The object defaults to the element’s box. */
+	glass?: number | FluidGlass;
 	/** How strongly dye bends a picture or HTML background, like thick glass. */
 	refraction?: number;
 	/** Shading from dye thickness, 0..1. */

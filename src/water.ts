@@ -2,8 +2,8 @@ import type { Attach } from './attach.ts';
 import { band, behind, linear, luminance, rgb } from './colour.ts';
 import { spring } from './spring.ts';
 import type { Gpu, Job } from './gpu.ts';
-import { rasterize, resolve } from './shape.ts';
-import { Stage, attachable, still } from './stage.ts';
+import { letterMask } from './shape.ts';
+import { Stage, attachable, direct, still } from './stage.ts';
 import source from './water.wgsl';
 
 export type { Attach } from './attach.ts';
@@ -15,12 +15,15 @@ export interface WaterOptions {
 	lens?: string;
 	/** The liquid climbs towards files dragged over the page. */
 	drop?: boolean;
-	/** Ripples follow the pointer, not only presses. Default: only for `light`. */
-	hover?: boolean;
+	/** Follow the pointer (default for light). For a light button, false waits for
+	 * a native click. A selector also sends one wave on entering that child. */
+	hover?: boolean | string;
 	/** Strength of `light`, 0..1. It never goes further than the text below stays readable. Default 0.75. */
 	strength?: number;
 	/** Stop the clock. `step()` still works. */
 	paused?: boolean;
+	/** Upper bound on canvas pixels per CSS pixel. Defaults to the display density. */
+	maxDpr?: number;
 }
 
 const FLOATS = 108, SPEED = 300, REACH = 14, DECAY = 0.45, FAR = 220;
@@ -37,7 +40,6 @@ class WaterStage extends Stage<WaterOptions> {
 	private flip = 0;
 	private made = '';
 	/** Font size, CSS px. */
-	private em = 16;
 	private presses: [x: number, y: number, height: number, width: number][] = [];
 	/** Bound on how high waves still are, CSS px. */
 	private energy = 0;
@@ -45,7 +47,7 @@ class WaterStage extends Stage<WaterOptions> {
 	private speed: Rect = [0, 0, 0, 0];
 	private target: Rect | null = null;
 	private climb = { x: 0, y: 0, now: 0, to: 0 };
-	private held: { x: number; y: number } | null = null;
+	private held: number | null = null;
 	private rippled = { at: -1e9, x: 0, y: 0 };
 	private colours!: { fill: readonly number[]; ink: readonly number[] };
 	/** Background the element was given directly, if any. */
@@ -62,7 +64,10 @@ class WaterStage extends Stage<WaterOptions> {
 	}
 	protected clear() { this.uniform.destroy(); for (const b of this.state) b.destroy(); this.field?.destroy(); this.letters?.destroy(); }
 	protected resized() { void this.prepare(); }
-	protected changed() { void this.prepare(); }
+	protected changed() {
+		if (!this.options.hover && this.held === null) this.relax();
+		void this.prepare();
+	}
 
 	/** The colours as the style sheet has them, before the liquid replaces them. */
 	private read() {
@@ -97,7 +102,6 @@ class WaterStage extends Stage<WaterOptions> {
 		const labels = look === 0 ? [...lines.getClientRects()].map((r) => this.local(r)).filter((r) => r.width > 1 && r.width < box.width - 4).slice(0, 8) : [];
 		labels.forEach((r, i) => data.set([r.left, r.top, r.right, r.bottom], 76 + i * 4));
 		new Uint32Array(data.buffer)[41] = labels.length;
-		this.em = px;
 		const chosen = o.lens ? element.querySelector(o.lens) : null;
 		this.target = chosen && at(this.local(chosen.getBoundingClientRect())).map((x, i) => (i < 2 ? x : Math.max(1, x - 5))) as Rect | null;
 		if (first || !this.lens || !this.target || still()) { this.lens = this.target && [...this.target]; this.speed = [0, 0, 0, 0]; }
@@ -107,11 +111,11 @@ class WaterStage extends Stage<WaterOptions> {
 			this.made = size;
 			for (const b of this.state) b.destroy();
 			this.field?.destroy(); this.letters?.destroy();
-			this.state = [0, 1].map(() => device.createBuffer({ size: grid[0] * grid[1] * 8, usage: GPUBufferUsage.STORAGE }));
+			this.state = [0, 1].map(() => device.createBuffer({ size: grid[0] * grid[1] * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }));
 			this.field = device.createTexture({ size: grid, format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
 			const pixels: [number, number] = soft ? [canvas.width, canvas.height] : [1, 1];
-			this.letters = device.createTexture({ size: pixels, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
-			if (soft) device.queue.copyExternalImageToTexture({ source: rasterize(...pixels, resolve('text', element, canvas), null, null, { blur: Math.max(1.5, 0.085 * px) * this.density }) }, { texture: this.letters, premultipliedAlpha: true }, pixels);
+			this.letters = device.createTexture({ size: pixels, format: 'rg8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+			if (soft) device.queue.copyExternalImageToTexture({ source: letterMask(element, canvas, Math.max(1.5, 0.085 * px) * this.density) }, { texture: this.letters, premultipliedAlpha: true }, pixels);
 			this.groups = []; this.shown.clear();
 		}
 		const waves = gpu!.job(source, 'waves', [0, 1, 2, 3, 4, 6], { LOOK: look }), painter = gpu!.painter(this.large, source, [0, 1, 5, 6], { LOOK: look });
@@ -145,19 +149,51 @@ class WaterStage extends Stage<WaterOptions> {
 
 	protected override listen(on: AddEventListenerOptions & { signal: AbortSignal }) {
 		const { element } = this, again = () => { if (this.painter) void this.prepare(); };
-		element.addEventListener('pointerdown', (e) => {
-			const { x, y } = this.at(e);
-			if (this.look === 2) { this.held = { x, y }; if (!still()) this.presses.push([x, y, -1, Math.max(3, this.em * 0.16)]); this.energy += 1; this.wake(); } else this.press(x, y, e.pointerType === 'pen' ? 0.5 + e.pressure : 1);
+		const click = () => element instanceof HTMLButtonElement && this.look === 1 && (this.options.hover === false || typeof this.options.hover === 'string');
+		element.addEventListener('pointerover', (e) => {
+			const { hover } = this.options;
+			if (typeof hover !== 'string' || !click() || e.pointerType === 'touch' || e.buttons || still()) return;
+			// Ignore stale contacts during startup. The page can give immediate
+			// feedback while it waits for the first frame.
+			if (element.dataset.fluid !== 'running') return;
+			const child = (e.target as Element).closest(hover);
+			if (!child || !element.contains(child) || (e.relatedTarget instanceof Node && child.contains(e.relatedTarget))) return;
+			const r = this.local(child.getBoundingClientRect());
+			this.press(r.x + r.width / 2, r.y + r.height / 2);
+			direct();
 		}, on);
-		element.addEventListener('keydown', (e) => { if (!e.repeat && (e.key === ' ' || e.key === 'Enter')) { const [x, y] = this.data.subarray(8); this.press(x, y); } }, on);
+		element.addEventListener('click', (e) => {
+			if (!click() || element.dataset.fluid !== 'running') return;
+			const { x, y } = e.detail ? this.at(e) : { x: this.data[8], y: this.data[9] };
+			this.press(x, y, 2);
+			if (!still()) direct();
+		}, on);
+		element.addEventListener('pointerdown', (e) => {
+			if (click() || still() || this.held !== null) return;
+			const { x, y } = this.at(e);
+			if (this.look === 2) { this.held = e.pointerId; this.touch(x, y); } else this.press(x, y, e.pointerType === 'pen' ? 0.5 + e.pressure : 1);
+			direct();
+		}, on);
+		element.addEventListener('keydown', (e) => { if (this.look !== 2 && !click() && !e.repeat && (e.key === ' ' || e.key === 'Enter')) { const [x, y] = this.data.subarray(8); this.press(x, y); } }, on);
 		addEventListener('pointermove', (e) => {
+			if (!this.seen || still() || (this.held === null && ((this.options.hover ?? this.look === 1) !== true || !(e.target instanceof Node && element.contains(e.target))))) return;
 			const { x, y, w, h } = this.at(e), old = this.rippled;
-			if (this.held) this.held = { x, y };
-			if (!(this.options.hover ?? this.look === 1) || x < 0 || y < 0 || x > w || y > h || e.timeStamp - old.at < 60 || Math.hypot(x - old.x, y - old.y) < 10) return;
+			if (this.held !== null) { if (this.held === e.pointerId) { this.touch(x, y); direct(); } return; }
+			if (x < 0 || y < 0 || x > w || y > h) return;
+			if (this.look === 2) { if (e.pointerType !== 'touch') this.touch(x, y); return; }
+			if (e.timeStamp - old.at < 60 || Math.hypot(x - old.x, y - old.y) < 10) return;
 			this.rippled = { at: e.timeStamp, x, y };
 			this.press(x, y, this.look === 1 ? 1.1 : 0.35);
 		}, on);
-		for (const end of ['pointerup', 'pointercancel'] as const) addEventListener(end, () => { this.held = null; }, on);
+		element.addEventListener('pointerleave', (e) => { if (this.held === null || e.pointerId === this.held) this.relax(); }, on);
+		for (const end of ['pointerup', 'pointercancel'] as const) addEventListener(end, (e) => {
+			if (this.held !== e.pointerId) return;
+			this.held = null;
+			if (end === 'pointerup' && e.pointerType === 'mouse' && this.options.hover && element.matches(':hover')) {
+				const { x, y } = this.at(e);
+				this.touch(x, y);
+			} else this.relax();
+		}, on);
 		for (const end of ['change', 'input', 'focusin', 'focusout'] as const) element.addEventListener(end, again, on);
 		addEventListener('reset', () => setTimeout(again), on); // the form puts its values back after this
 		addEventListener('resize', again, on);
@@ -176,12 +212,33 @@ class WaterStage extends Stage<WaterOptions> {
 		addEventListener('drop', (e) => { if (this.climb.to === 1) { const { x, y } = this.at(e); this.press(x, y); } leave(); }, on);
 	}
 
+	// A held contact displaces the glaze more deeply than a hover.
+	private touch(x: number, y: number) {
+		this.data.set([x, y], 42);
+		this.data[35] = this.held !== null ? 1 : .6;
+		this.energy = Math.max(this.energy, .2);
+		this.wake();
+	}
+	private relax() {
+		if (!this.data[35]) return;
+		this.data[35] = 0;
+		this.energy = Math.max(this.energy, .2);
+		this.wake();
+	}
+	protected override calm() {
+		this.held = null;
+		this.data[35] = 0;
+		if (this.look === 2 && this.painter) void this.prepare();
+		else this.wake(true);
+	}
+
 	solve(compute: () => GPUComputePassEncoder, dt: number): boolean {
-		const { data, gpu, waves, lens, target, climb, held } = this;
+		const { data, gpu, waves, lens, target, climb } = this;
 		if (!this.painter) return false;
 		const counts = new Uint32Array(data.buffer), repeat = Math.max(1, Math.ceil(dt * 60 - 0.01)), [, , , , cols, rows] = data;
 		data.set(lens ?? [0, 0, 0, 0], 16);
-		let moving = Number(Boolean(held));
+		// A stationary pointer needs no more frames once the field settles.
+		let moving = 0;
 		if (lens && target && dt) for (let i = 0; i < 4; i++) {
 			const [x, v] = spring(lens[i] - target[i], this.speed[i], 11, 0.8, dt);
 			lens[i] = x + target[i]; this.speed[i] = v;
@@ -192,11 +249,10 @@ class WaterStage extends Stage<WaterOptions> {
 		data.set(lens ?? [0, 0, 0, 0], 12);
 		data.set([climb.x, climb.y, climb.now < 1e-3 ? 0 : climb.now, Math.max(24, 0.6 * Math.min(data[10], data[11]) + 0.24 * Math.max(data[10], data[11]))], 36);
 		data[6] = dt / repeat / 4;
-		if (held) this.presses.push([held.x, held.y, -14 * dt, Math.max(3, this.em * 0.16)]);
 		const pushes = this.presses.splice(0, 8);
 		pushes.forEach(([x, y, h, w], i) => data.set([x, y, h / repeat, w], 44 + i * 4));
 		counts[40] = pushes.length;
-		this.energy = (this.energy + (this.look === 2 && held ? 1 : 0)) * Math.exp(-dt / DECAY);
+		this.energy *= Math.exp(-dt / DECAY);
 		gpu!.device.queue.writeBuffer(this.uniform, 0, data);
 		const pass = compute();
 		for (let i = 0; i < repeat; i++) {

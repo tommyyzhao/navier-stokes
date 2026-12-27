@@ -7,6 +7,6 @@ export interface Attach<O> {
 	set(options: Partial<O>): void;
 	/** Advances by `seconds` and draws, for `paused` effects and tests. */
 	step(seconds?: number): void;
-	/** Resolves once running, or to false where WebGPU is unavailable. */
+	/** Resolves true on first successful draw, false if unavailable or initialisation fails. */
 	readonly ready: Promise<boolean>;
 }

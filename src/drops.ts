@@ -15,9 +15,14 @@ interface Traits {
 	/** How fast a thrown body slows down, per second. */
 	glide: number;
 }
+// Rayleigh's l=2 mode: omega² = 8 sigma / (rho R³). A CSS pixel has no
+// physical length. Calibrate time against the original water button at R=22px,
+// use SI material ratios at room temperature, and bound the UI time scale.
+// A pill is constrained along its length, so R is its transverse radius.
+const WATER = 19, MERCURY = WATER * Math.sqrt((0.476 / 13546) / (0.0728 / 998));
 const TRAITS: Record<Material, Traits> = {
-	water: { omega: 19, zeta: 0.18, fine: 1.6, sway: 17, settle: 0.42, lean: 0.84, blend: 0.58, tip: 0.38, reach: 1.65, recoil: 1.08, most: 0.25, fill: 6.2, spray: 7, glide: 6 },
-	mercury: { omega: 25, zeta: 0.14, fine: 1.5, sway: 22, settle: 0.36, lean: 0.72, blend: 0.5, tip: 0.34, reach: 1.45, recoil: 1.25, most: 0.22, fill: 7.5, spray: 5, glide: 5 },
+	water: { omega: WATER, zeta: 0.18, fine: 1.6, sway: 17, settle: 0.42, lean: 0.84, blend: 0.58, tip: 0.38, reach: 1.65, recoil: 1.08, most: 0.25, fill: 6.2, spray: 7, glide: 6 },
+	mercury: { omega: MERCURY, zeta: 0.13, fine: 1.7, sway: 16, settle: 0.41, lean: 0.48, blend: 0.41, tip: 0.33, reach: 1.08, recoil: 1.04, most: 0.18, fill: 6, spray: 4, glide: 5 },
 	jelly: { omega: 13.5, zeta: 0.095, fine: 1.35, sway: 12.5, settle: 0.24, lean: 0.92, blend: 0.66, tip: 0.42, reach: 1.9, recoil: 1.42, most: 0.27, fill: 4.6, spray: 0, glide: 8 },
 	honey: { omega: 9, zeta: 0.72, fine: 1.65, sway: 8.5, settle: 0.84, lean: 0.96, blend: 0.74, tip: 0.36, reach: 2.1, recoil: 0.7, most: 0.21, fill: 2.8, spray: 1, glide: 14 }
 };
@@ -33,6 +38,13 @@ export interface Forces { material: Material; pointer: 'pull' | 'push' | false; 
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
 const smooth = (a: number, b: number, x: number) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+// Honey and jelly are art-directed viscoelastic responses.
+function frequency(t: Traits, body: Box) {
+	return t === TRAITS.water || t === TRAITS.mercury
+		? t.omega * clamp((22 / Math.min(body.w, body.h)) ** 1.5, 0.5, 2)
+		: t.omega;
+}
 
 /** Distance from a resting body, negative inside, and the direction straight out of it. */
 export function outside(b: Box, x: number, y: number): [d: number, nx: number, ny: number] {
@@ -95,9 +107,9 @@ export class Drops {
 				this.shed(px - nx * size, py - ny * size, v[0] + x * go - ny * much * 0.2 * (this.random() - 0.5), v[1] + y * go + nx * much * 0.2 * (this.random() - 0.5), size, 3.4);
 				b.lost = clamp(b.lost + (size * size) / (b.w * b.h), 0, 0.16);
 			}
-			this.ripple(b, b.x + nx * b.w, b.y + ny * b.h, -0.12 * t.omega);
+			this.ripple(b, b.x + nx * b.w, b.y + ny * b.h, -0.12 * frequency(t, b));
 			was[0] = v[0]; was[1] = v[1];
-		} else if (much > 700 && b.soft.calm <= 0) { this.ripple(b, b.x + (x / much) * b.w, b.y + (y / much) * b.h, -0.05 * t.omega * Number(!held)); b.soft.calm = 0.15; }
+		} else if (much > 700 && b.soft.calm <= 0) { this.ripple(b, b.x + (x / much) * b.w, b.y + (y / much) * b.h, -0.05 * frequency(t, b) * Number(!held)); b.soft.calm = 0.15; }
 		was[0] += (v[0] - was[0]) * k; was[1] += (v[1] - was[1]) * k;
 	}
 
@@ -112,7 +124,9 @@ export class Drops {
 	/** A press at a point: a dent that rings out. */
 	press(x: number, y: number) {
 		const near = this.nearest(x, y);
-		if (near && near.d < 4) this.ripple(near.body, x, y, 0.2 * TRAITS[this.forces.material].omega);
+		if (!near || near.d >= 4) return false;
+		this.ripple(near.body, x, y, 0.2 * frequency(TRAITS[this.forces.material], near.body));
+		return true;
 	}
 
 	private nearest(x: number, y: number) {
@@ -122,13 +136,14 @@ export class Drops {
 	}
 
 	private shed(x: number, y: number, vx: number, vy: number, size: number, life: number) {
-		if (this.free.length < 11) this.free.push({ x, y, vx, vy, r: size, size, k: 0, age: 0, life });
+		if (this.free.length >= 11) return;
+		this.free.push({ x, y, vx, vy, r: size, size, k: 0, age: 0, life });
 		this.broken++;
 	}
 
 	private snap(body: Body, nx: number, ny: number, swipe: number) {
 		const t = TRAITS[this.forces.material], { tip, pointer } = this, R = Math.min(body.w, body.h), full = this.volume;
-		this.ripple(body, tip.x, tip.y, 0.24 * t.recoil * t.omega * (0.6 + 0.5 * full));
+		this.ripple(body, tip.x, tip.y, 0.24 * t.recoil * frequency(t, body) * (0.6 + 0.5 * full));
 		body.vx -= nx * R * t.recoil * t.sway * 0.16;
 		body.vy -= ny * R * t.recoil * t.sway * 0.16;
 		if (swipe > 1) { // too fast to fill the neck: the rim sprays
@@ -163,7 +178,7 @@ export class Drops {
 			} else {
 				if (this.away && d < reach * 0.42) this.away = false;
 				if (d <= reach && !this.away) {
-					const stretch = clamp(d / reach, 0, 1), speed = Math.hypot(p.vx, p.vy), out = smooth(-R * 0.65, R * 0.15, d), far = f.breaks ? Math.min(Math.max(d, 0), reach * 0.86) : R * 0.72 * (1 - Math.exp(-Math.max(d, 0) / R));
+					const stretch = clamp(d / Math.max(reach, 1e-4), 0, 1), speed = Math.hypot(p.vx, p.vy), out = smooth(-R * 0.65, R * 0.15, d), far = f.breaks ? Math.min(Math.max(d, 0), reach * 0.86) : R * 0.72 * (1 - Math.exp(-Math.max(d, 0) / R));
 					if (this.held !== near.i) { this.held = near.i; if (tip.r < 0.1) Object.assign(tip, { x: p.x, y: p.y }); }
 					this.volume = d > -R * 0.55 ? Math.min(1, this.volume + (dt * t.fill * (0.48 + 0.52 * stretch)) / (1 + (speed / (SWIPE * 0.7)) ** 2.4)) : this.volume * Math.exp(-4 * dt);
 					const r = R * t.tip * (f.breaks ? 0.54 + 0.46 * Math.sqrt(this.volume) : 1) * (0.58 + 0.42 * out), waist = f.breaks ? 4.6 * (1 - 0.86 * smooth(0.6, 1, stretch)) : 5.5;
@@ -171,7 +186,7 @@ export class Drops {
 					target = { x: d > 0 ? p.x - nx * (d - far) : p.x, y: d > 0 ? p.y - ny * (d - far) : p.y, r, k: Math.max(R * t.blend * out, Math.max(0, far - r + waist) * 3.05) };
 					const by = Math.min(R * 0.34, long * t.lean * 0.22 * (1 - 0.35 * stretch)) * f.strength;
 					lean = { i: near.i, x: ((p.x - body.x) / long) * by, y: ((p.y - body.y) / long) * by };
-					this.ripple(body, p.x, p.y, -0.055 * stretch * t.omega ** 2 * dt);
+					this.ripple(body, p.x, p.y, -0.055 * stretch * frequency(t, body) ** 2 * dt);
 				} else if (this.held >= 0) {
 					const from = this.bodies[this.held], swipe = Math.hypot(p.vx, p.vy) / SWIPE;
 					if (from && f.breaks && (this.volume > 0.3 || (swipe > 1 && t.spray))) { this.snap(from, nx, ny, this.volume > 0.3 && swipe < 1.35 ? 0 : swipe); this.away = true; }
@@ -183,18 +198,22 @@ export class Drops {
 		} else this.held = -1;
 		if (this.held < 0) this.volume *= Math.exp(-9 * dt);
 		const fast = 1 - Math.exp(-24 * dt);
+		// The neck lags the hand. The fluid beneath it feels the velocity of
+		// the tip itself, including the last bit of motion after a pull.
+		tip.vx = (target.x - tip.x) * fast / dt;
+		tip.vy = (target.y - tip.y) * fast / dt;
 		for (const key of ['x', 'y', 'r', 'k'] as const) tip[key] += (target[key] - tip[key]) * fast;
 		this.hover += (hover - this.hover) * (1 - Math.exp(-12 * dt));
 
 		if (f.room) {
-			for (const h of drift(this.bodies, ...f.room, { tone: t.sway, ring: t.settle * 1.25, glide: this.glide }, dt)) this.ripple(this.bodies[h.body], h.x, h.y, Math.min(0.24, h.speed / 5000) * t.omega);
+			for (const h of drift(this.bodies, ...f.room, { tone: t.sway, ring: t.settle * 1.25, glide: this.glide }, dt)) this.ripple(this.bodies[h.body], h.x, h.y, Math.min(0.24, h.speed / 5000) * frequency(t, this.bodies[h.body]));
 			for (const b of this.bodies) this.jolt(b, dt);
 		}
 
 		this.bodies.forEach((body, i) => {
-			const R = Math.min(body.w, body.h), to = lean.i === i ? lean : { x: 0, y: 0 };
+			const R = Math.min(body.w, body.h), base = frequency(t, body), to = lean.i === i ? lean : { x: 0, y: 0 };
 			for (let m = 0; m < 4; m++) {
-				const n = m + 2, omega = t.omega * Math.sqrt((n * (n - 1) * (n + 2)) / 8), zeta = (t.zeta * t.omega * (n / 2) ** t.fine) / omega, cap = t.most / (1 + 0.28 * m); // Rayleigh's frequencies of a liquid drop
+				const n = m + 2, omega = base * Math.sqrt((n * (n - 1) * (n + 2)) / 8), zeta = (t.zeta * base * (n / 2) ** t.fine) / omega, cap = t.most / (1 + 0.28 * m); // Rayleigh's frequencies of a liquid drop
 				for (const [x, v] of [[body.a, body.va], [body.b, body.vb]]) {
 					[x[m], v[m]] = spring(x[m], v[m], omega, zeta, dt);
 					x[m] = clamp(x[m], -cap, cap);
@@ -218,7 +237,7 @@ export class Drops {
 				if ((d.x < wall && d.vx < 0) || (d.x > f.room[0] - wall && d.vx > 0)) d.vx *= -0.6;
 				if ((d.y < wall && d.vy < 0) || (d.y > f.room[1] - wall && d.vy > 0)) d.vy *= -0.6;
 			}
-			if (d.age > 0.25 && home && home.d < -d.r * 0.4) { this.ripple(home.body, d.x, d.y, 0.05 * t.omega * (d.r / 6)); return false; }
+			if (d.age > 0.25 && home && home.d < -d.r * 0.4) { this.ripple(home.body, d.x, d.y, 0.05 * frequency(t, home.body) * (d.r / 6)); return false; }
 			return d.age < d.life;
 		});
 		// At rest is when nothing has changed for a while, not when nothing is bent: a pointer that stays, or a neighbour, may hold a body out of shape for good.

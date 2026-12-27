@@ -1,6 +1,6 @@
-import { isLarge, type Gpu, type Job, type Table } from './gpu.ts';
+import { compiling, isLarge, type Gpu, type Job, type Table } from './gpu.ts';
 import { FIELD, kernel, type Entry } from './kernels.ts';
-import { DEFAULTS, isDye, wheel, type Background, type Dye, type Edge, type FluidOptions, type Resolved, type Source, type Splat, type Veil } from './options.ts';
+import { DEFAULTS, isDye, wheel, type Background, type Bursts, type Dye, type Edge, type FluidOptions, type Resolved, type Source, type Splat, type Veil } from './options.ts';
 import { rgb } from './colour.ts';
 import { rasterize } from './shape.ts';
 import { coarsen, faces, gridSize, inverse, pack } from './solver.ts';
@@ -8,6 +8,20 @@ import { coarsen, faces, gridSize, inverse, pack } from './solver.ts';
 const EDGES: readonly Edge[] = ['left', 'right', 'top', 'bottom'];
 export const MAX_SPLATS = 64;
 const SPLAT_FLOATS = 16;
+
+/** A common physical radius and signed tangential speed. Only the x
+ * coordinate needs conversion from heights to normalised canvas width. */
+export function jets(b: Bursts, aspect: number, phase: number, ink = false): Splat[] {
+	const { r, speed } = b.orbit!, [cx, cy] = b.at ?? [.5, .5], n = Math.min(MAX_SPLATS, b.count ?? 1);
+	return Array.from({ length: n }, (_, i) => {
+		const a = 2 * Math.PI * (phase + i / n), x = Math.cos(a), y = Math.sin(a);
+		return {
+			at: [cx + r * x / aspect, cy + r * y], velocity: [-speed * y, speed * x],
+			dye: b.dyes?.length ? b.dyes[i % b.dyes.length] : wheel(i / n, ink), radius: b.radius, heat: b.heat
+		};
+	});
+}
+
 /** Thickness one splat adds, and the most dye can pile up, in canvas heights. */
 const DOSE = 0.06, THICKEST = 0.24;
 /** Heights a stroke pulls a picture in 1/60 s, at `warp: 1`. */
@@ -18,12 +32,21 @@ const RADIUS = 0.04, REACH = Math.sqrt(14);
 const FOLDS = 384;
 const TONES = { none: 0, neutral: 1, agx: 2 }, BY = { dye: 0, heat: 1, speed: 2 };
 /** Look uniform, in floats. */
-const LOOK = 76;
+const LOOK = 80;
 
 /** Elements that are not already pictures are drawn as live HTML. */
 export const isHtml = (b: unknown): b is HTMLElement => b instanceof HTMLElement && !(b instanceof HTMLImageElement) && !(b instanceof HTMLCanvasElement);
 type Picture = Exclude<Background, string | null>;
 const isPicture = (b: Background | undefined): b is Picture => b !== undefined && b !== null && typeof b !== 'string';
+// Use the same centre crop for WebGPU and the still fallback.
+export function coverImage(c: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, b: ImageBitmap | HTMLImageElement | HTMLCanvasElement | OffscreenCanvas) {
+	const { width, height } = c.canvas;
+	const [w, h] = b instanceof HTMLImageElement ? [b.naturalWidth, b.naturalHeight] : [b.width, b.height];
+	if (!w || !h) return;
+	const k = Math.max(width / w, height / h);
+	c.imageSmoothingQuality = 'high';
+	c.drawImage(b, (width - w * k) / 2, (height - h * k) / 2, w * k, h * k);
+}
 export const veilOf = (v: FluidOptions['veil']): Veil | undefined => (!v ? undefined : typeof v === 'object' && 'cover' in v ? v : { cover: v });
 
 /** Whether the flow carries the background along. It is looked up just like marbling. */
@@ -38,6 +61,12 @@ const finite = (x: number) => (Number.isFinite(x) ? x : 0);
 /** Elements of the page cover the obstacles they stand for, so nobody sees those edges. */
 const edged = (o: FluidOptions) => o.obstacles && (o.obstacleColor || [o.obstacles].flat().some((s) => typeof s === 'string' || !(s.type === 'element' || (s.type === 'rect' && s.page))));
 export const isSharp = (o: Resolved) => Boolean(o.embedded || o.fill || o.shape || edged(o) || o.glass || o.particles || isPicture(o.background) || isPicture(veilOf(o.veil)?.cover));
+
+// Only irregular silhouettes need the second, blurred mask.
+function bevel(o: Resolved) {
+	const s = Array.isArray(o.shape) && o.shape.length === 1 ? o.shape[0] : o.shape;
+	return s?.type === 'rect' && !s.invert && !o.obstacles && s.x === 0 && s.y === 0 && s.w === 1 && s.h === 1 ? s.radius ?? 0 : -1;
+}
 
 const glows = (o: FluidOptions) => (o.bloom?.strength ?? 0) > 0 || (o.rays ?? 0) > 0;
 
@@ -72,20 +101,26 @@ export class Sim {
 	private dyeTextures: GPUTexture[] = [];
 	private dye: GPUTextureView[] = [];
 	private pressure: GPUBuffer[] = [];
+	private phases: GPUBuffer[] = [];
 	private shelf!: GPUTexture;
 	private picture!: GPUTexture;
 	/** Picture on the veil. */
 	private sheet!: GPUTexture;
 	private cover!: GPUTexture;
+	private pendingCopy = false;
 	/** Marbling at rest, and how far it has been carried (see `seen` in field.wgsl). */
 	private marbling!: GPUTexture;
 	private folds: GPUTexture[] = [];
 	private flip = 0;
 	private turn = 0;
 	private bend = 0;
-	/** For noise only. */
-	private seed: number;
+	// The shader needs a small, stable noise coordinate. Consuming a burst must
+	// never advance that coordinate or the pointer stream.
+	private seed!: number;
+	private stream!: number;
+	private brush!: number;
 	private time = 0;
+	private reduced = false;
 	private next = 0;
 	/** Seconds since something last pushed. */
 	private idle = 0;
@@ -93,7 +128,9 @@ export class Sim {
 	/** Upper bound on any dye value. Moving never raises it, so it shows when the picture is blank without reading it back. */
 	brightest = 0;
 	/** Cells with fluid in them, for bursts. */
-	private wet?: Uint8Array | null;
+	private wet?: Uint8Array;
+	/** Index the mask once for unconstrained bursts, even on a one-cell stroke. */
+	private sites?: number[];
 	/** The marbling has to be drawn, again or once its shader is there. */
 	private unfilled = false;
 
@@ -102,20 +139,39 @@ export class Sim {
 		this.params = [0, 1].map(() => buffer(208));
 		this.splats = [0, 1].map(() => buffer(MAX_SPLATS * SPLAT_FLOATS * 4));
 		this.lookData = buffer(LOOK * 4);
-		this.seed = (o.seed ?? Math.random() * 4096) % 4096;
+		this.reseed();
 		this.allocate();
 	}
 
 	private get aspect() { return this.width / this.height; }
 	/** Whether the canvas is drawn in a render pass of its own. An embedded fluid has no canvas. */
 	private get drawn() { return isLarge(this.width, this.height) && !this.o.embedded; }
-	private get fused() { return !isSharp(this.o) && this.dyeSize.w === this.width && this.dyeSize.h === this.height; }
+	private get fused() { return !(compiling.stops && this.o.obstacles) && !isSharp(this.o) && this.dyeSize.w === this.width && this.dyeSize.h === this.height; }
 
 	/** Takes new options, a new canvas size, or both. */
 	set(o: Resolved, width = this.width, height = this.height) {
 		const old = this.o, same = (...keys: (keyof FluidOptions)[]) => keys.every((k) => JSON.stringify(old[k]) === JSON.stringify(o[k])) && !old.moving === !o.moving, resized = width !== this.width || height !== this.height;
+		// On WebKit the first linear blit can be a cold pipeline. Keep the old
+		// textures alive until the latest resize can actually resample them.
+		const allocate = resized || !same('resolution', 'detail', 'shape', 'obstacles', 'open', 'wind', 'stick') || typeof o.glass !== typeof old.glass || !o.glass !== !old.glass || !o.bursts !== !old.bursts || marbled(o) !== marbled(old) || !o.fill !== !old.fill || glows(o) !== glows(old) || !o.particles !== !old.particles || o.particles?.count !== old.particles?.count;
+		if (allocate && compiling.stops) {
+			const copy = kernel(this.gpu, 'copy');
+			if (!copy.pipeline) {
+				this.pendingCopy = true;
+				const next = copy.ready.then((): Promise<unknown> | void => {
+					if (this.ready !== next) return;
+					this.set(o, width, height);
+					this.changed();
+					return this.ready;
+				});
+				this.ready = next;
+				return;
+			}
+		}
+		this.pendingCopy = false;
 		Object.assign(this, { o, width, height });
-		if (resized || !same('resolution', 'detail', 'shape', 'obstacles', 'open', 'wind', 'stick') || !o.glass !== !old.glass || !o.bursts !== !old.bursts || marbled(o) !== marbled(old) || !o.fill !== !old.fill || glows(o) !== glows(old) || o.particles?.count !== old.particles?.count) this.allocate();
+		if (o.seed !== old.seed) { this.reseed(); this.unfilled = Boolean(o.fill); }
+		if (allocate) this.allocate();
 		else {
 			if (!same('fill')) this.unfilled = true;
 			if (old.background !== o.background || veilOf(old.veil)?.cover !== veilOf(o.veil)?.cover) this.loadPictures();
@@ -124,8 +180,8 @@ export class Sim {
 	}
 
 	private sized() {
-		const short = Math.min(Math.max(16, this.o.detail ?? (this.o.warp ? 256 : DEFAULTS.detail)), this.width, this.height), scale = short / Math.min(this.width, this.height);
-		return [this.width, this.height].map((x) => Math.round(x * scale)).join();
+		const short = Math.min(Math.max(16, this.o.detail || (this.o.warp ? 256 : DEFAULTS.detail)), this.width, this.height), scale = short / Math.min(this.width, this.height);
+		return [this.width, this.height].map((x) => Math.round(x * scale));
 	}
 
 	/** Builds every size- or shape-dependent resource. Dye and motion carry over, resampled. */
@@ -133,7 +189,7 @@ export class Sim {
 		const { device } = this.gpu, { o, width, height } = this, stale = this.owned, oldDye = this.dye[this.flip], oldVelocity = this.velocity[this.turn], oldFolds = this.folds[this.bend]?.createView();
 		this.owned = [];
 		this.groups.clear();
-		const { w, h, unit } = gridSize(o.resolution ?? DEFAULTS.resolution, width, height), [dw, dh] = this.sized().split(',').map(Number);
+		const { w, h, unit } = gridSize(o.resolution ?? DEFAULTS.resolution, width, height), [dw, dh] = this.sized();
 		Object.assign(this.grid, { w, h, unit });
 		Object.assign(this.dyeSize, { w: dw, h: dh });
 
@@ -150,11 +206,12 @@ export class Sim {
 			device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: true }, [x, y]);
 			return texture;
 		};
-		this.velocityTextures = [0, 1, 2].map(() => field(w + 1, h + 1)); // the third holds velocity before the pressure solve
+		this.velocityTextures = [0, 1].map(() => field(w + 1, h + 1));
 		this.velocity = this.velocityTextures.map((t) => t.createView());
 		this.dyeTextures = [0, 1].map(() => field(dw, dh, this.fused && this.drawn ? 0 : T.STORAGE_BINDING));
 		this.dye = this.dyeTextures.map((t) => t.createView());
 		this.pressure = [0, 1].map(() => storage(w * h));
+		this.phases = compiling.stops ? [0, 1, 2].map((i) => storage(new Uint32Array([i]), B.UNIFORM)) : [];
 		this.flip = this.turn = this.bend = 0;
 		const folded = marbled(o), least = Math.min(1, FOLDS / Math.min(dw, dh)), [mw, mh] = folded ? [dw, dh] : [1, 1];
 		this.unfilled = Boolean(o.fill);
@@ -172,7 +229,8 @@ export class Sim {
 			const pixels = rasterize(w * 2, h * 2, shape, obstacles, null, { read: true }).getContext('2d')!.getImageData(0, 0, w * 2, h * 2).data;
 			fluid = (x, y) => { const i = (y * 2 * w * 2 + x * 2) * 4, down = w * 8; return pixels[i] + pixels[i + 4] + pixels[i + down] + pixels[i + down + 4] >= 510; };
 		}
-		this.wet = o.bursts && Uint8Array.from({ length: w * h }, (_, i) => Number(fluid(i % w, Math.floor(i / w))));
+		this.sites = undefined;
+		this.wet = o.bursts && (shape || obstacles) ? Uint8Array.from({ length: w * h }, (_, i) => Number(fluid(i % w, Math.floor(i / w)))) : undefined;
 		const fine = faces(w, h, fluid, edges), mid = coarsen(fine, 4), coarse = coarsen(mid, unit / 4);
 		// Walls that move every frame leave no time for an exact solution. The one without walls is close, and the finer grids correct it.
 		const { stride, g } = inverse(o.moving ? faces(coarse.w, coarse.h, () => true, edges) : coarse);
@@ -181,15 +239,14 @@ export class Sim {
 		new Float32Array(level).set(edges, 4);
 		const size = storage(new Float32Array(level), B.UNIFORM), coarsest = storage(stride);
 		const plain = !shape && !obstacles;
-		this.cover = mask(...(glass || !plain ? [width, height] : [1, 1]) as [number, number], glass ? 'rgba8unorm' : 'rg8unorm', rasterize(glass || !plain ? width : 1, glass || !plain ? height : 1, shape, obstacles, obstacles, { blur: glass ? 0.07 * height : 0 }));
+		const relief = glass && (typeof glass === 'number' || bevel(o) < 0), cw = glass || !plain ? width : 1, ch = glass || !plain ? height : 1;
+		this.cover = mask(cw, ch, relief ? 'rgba8unorm' : 'rg8unorm', rasterize(cw, ch, shape, obstacles, obstacles, { blur: relief ? 0.07 * height : 0 }));
 		const whole = plain && !stick, C = mask(whole ? 1 : dw, whole ? 1 : dh, 'rg8unorm', rasterize(whole ? 1 : dw, whole ? 1 : dh, shape, obstacles, stick?.shape, { soft: 0.018 * dh }));
 		const sparks = o.particles ? Math.min(1e6, o.particles.count ?? 4000) : 0;
 		this.dots = sparks ? storage(sparks * 4, B.STORAGE | B.VERTEX) : undefined;
-		// Age past the end, so the first step scatters them.
-		if (this.dots) device.queue.writeBuffer(this.dots, 0, new Float32Array(sparks * 4).fill(10));
 		this.table = {
 			1: this.gpu.sampler, 4: C.createView(), 7: storage(w * h), 8: storage(pack(fine)), 9: storage((w * h) / 16), 10: storage((w * h) / 16),
-			11: storage(pack(mid)), 12: size, 14: coarsest, 15: coarsest, 16: storage(g), 17: this.dots!, 20: this.marbling.createView()
+			11: storage(pack(mid)), 12: size, 14: coarsest, 15: coarsest, 16: storage(g), 17: this.dots!, 20: this.marbling.createView(), 21: storage(2 * (w + 1) * (h + 1))
 		};
 		this.loadPictures();
 		this.replan();
@@ -221,12 +278,8 @@ export class Sim {
 		const texture = this.own(device.createTexture({ size: some ? [width, height] : [1, 1], format: fine ? FIELD : 'rgba8unorm', mipLevelCount: fine ? levels(width, height) : 1, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT }));
 		if (!some) return texture;
 		if (isHtml(b)) { this.picture = texture; this.drawHtml(b); return texture; }
-		const [w, h] = b instanceof HTMLImageElement ? [b.naturalWidth, b.naturalHeight] : [b.width, b.height];
-		if (!w || !h) return texture;
-		// Cover the canvas; the 2D canvas resamples better than one bilinear tap.
-		const c = new OffscreenCanvas(width, height).getContext('2d')!, k = Math.max(width / w, height / h);
-		c.imageSmoothingQuality = 'high';
-		c.drawImage(b as CanvasImageSource, (width - w * k) / 2, (height - h * k) / 2, w * k, h * k);
+		const c = new OffscreenCanvas(width, height).getContext('2d')!;
+		coverImage(c, b);
 		try { device.queue.copyExternalImageToTexture({ source: c.canvas }, { texture, premultipliedAlpha: true }, [width, height]); } catch (error) { console.error('navier-stokes: a picture from another site needs the crossorigin attribute', error); }
 		return texture;
 	}
@@ -249,8 +302,15 @@ export class Sim {
 		f.set([this.width, this.height, this.aspect, tone]);
 		if (typeof back === 'string') f.set([...rgb(back), 1], 4); else f[7] = Number(carried);
 		if (o.obstacleColor) f.set([...rgb(o.obstacleColor), 1], 8);
-		f.set([light, specular, o.warp ?? 0], 12);
-		f.set([Number(isPicture(back)), plain || o.warp ? o.refraction ?? 0 : o.refraction ?? DEFAULTS.refraction, Number(o.ink ?? false), o.glass ?? 0], 16);
+		const EMISSION = o.heat?.emission && !o.palette && !o.ink && !veil && !o.warp;
+		f.set([light, specular, o.warp ?? 0, Number(Boolean(EMISSION))], 12);
+		f.set([0, o.refraction ?? (plain || o.warp ? 0 : DEFAULTS.refraction), Number(o.ink ?? false), 0], 16);
+		const glass = o.glass;
+		if (glass && typeof glass === 'object') {
+			const limit = (v: number, max = 1) => Math.min(max, Math.max(0, finite(v)));
+			f[19] = limit(glass.refraction ?? .6);
+			f.set([limit(glass.thickness ?? .09, .25), limit(glass.frost ?? .02, .1), limit(glass.reflectivity ?? .55), bevel(o)], 76);
+		} else { f[19] = Number(glass ?? 0); f[79] = -2; }
 		if (veil) {
 			if (typeof veil.cover === 'string') f.set([...rgb(veil.cover), 1], 20);
 			if (veil.fringe) f.set([...rgb(veil.fringe), 1], 24);
@@ -268,25 +328,48 @@ export class Sim {
 		const flags = (on: Record<string, unknown>) => Object.fromEntries(Object.entries(on).map(([k, v]) => [k, Number(Boolean(v))]));
 		const bloom = (o.bloom?.strength ?? 0) > 0, rays = (o.rays ?? 0) > 0, mask = o.shape || o.obstacles, { fused } = this;
 		const moving = { MASK: mask, STICK: o.stick, SHARP: (o.sharpness ?? DEFAULTS.sharpness) > 0, DRAIN: o.drain, WARP: o.warp }, MARBLED = marbled(o);
-		const painting = { GLASS: o.glass, PALETTE: o.palette, SHADE: light || specular, PICTURE: isPicture(back) && !carried, VEIL: veil, MASK: mask, INK: o.ink, BLOOM: bloom, RAYS: rays, TONE: tone, WARP: o.warp, MARBLED };
-		const plan: Plan = {
-			advance: kernel(gpu, 'advance', flags({ STIRRED: o.heat || o.turbulence || (o.drift ?? DEFAULTS.drift) > 0 || o.fill, SWIRL: (o.swirl ?? DEFAULTS.swirl) > 0, VISCOUS: o.viscosity, OPEN: this.open().some(Boolean) })),
-			lower: kernel(gpu, 'lower'), middle: kernel(gpu, 'middle'), upper: kernel(gpu, 'upper'), copy: kernel(gpu, 'copy')
-		};
-		if (glows(o)) Object.assign(plan, { glow: kernel(gpu, 'glow', flags({ MARBLED })), spread: kernel(gpu, 'spread') });
+		const painting = { GLASS: o.glass, PALETTE: o.palette, SHADE: light || specular, PICTURE: isPicture(back) && !carried, VEIL: veil, MASK: mask, INK: o.ink, BLOOM: bloom, RAYS: rays, TONE: tone, WARP: o.warp, MARBLED, EMISSION };
+		const plan: Plan = { lower: kernel(gpu, 'lower'), middle: kernel(gpu, 'middle') };
+		if (!compiling.stops || MARBLED || o.fill) plan.copy = kernel(gpu, 'copy');
+		if (glows(o)) Object.assign(plan, { glow: kernel(gpu, 'glow', flags({ MARBLED, EMISSION })), spread: kernel(gpu, 'spread', flags({ EMISSION })) });
 		if (o.fill) plan.fill = kernel(gpu, 'fill');
 		if (MARBLED) plan.fold = kernel(gpu, 'fold');
 		if (this.dots) Object.assign(plan, { sparks: kernel(gpu, 'sparks', flags({ MARBLED })), glint: kernel(gpu, 'glint') });
+		// The masked valve, wordmark and page backdrop share a WebKit
+		// paint pipeline. Uniform guards select each finish.
+		if (compiling.stops && !fused && mask && !MARBLED && !o.warp && !veil && !o.stick && !o.drain && !o.palette && !isPicture(back) && !glows(o) && !light && !specular && typeof o.glass !== 'object') {
+			Object.assign(painting, { GLASS: true, TONE: true, EMISSION: true, INK: true });
+		}
 		const small = this.drawn ? '' : 'Small';
+		const velocity = { STIRRED: o.heat?.lift || o.turbulence || (o.drift ?? DEFAULTS.drift) > 0 || o.fill?.stir, SWIRL: (o.swirl ?? DEFAULTS.swirl) > 0, VISCOUS: o.viscosity };
+		// A single translation of the sampled and writable textures for Metal.
+		// Dispatches stay separate, with the two pressure passes in between.
+		// Sharpness and forcing already have uniform guards. Keeping them in
+		// the shader lets the valve, heated pan and flame use the same job.
+		if (compiling.stops && !fused)
+			plan.advance = plan.upper = plan.carry = kernel(gpu, 'evolve', flags({ ...velocity, ...moving, SHARP: true, STIRRED: true }));
+		else {
+			plan.advance = kernel(gpu, 'advance', flags(velocity));
+			plan.upper = kernel(gpu, 'upper');
+		}
 		if (fused) plan[`both${small}`] = kernel(gpu, `both${small}`, flags({ ...moving, ...painting }));
 		else {
-			plan.carry = kernel(gpu, 'carry', flags(moving));
+			plan.carry ??= kernel(gpu, 'carry', flags(moving));
 			if (!o.embedded) plan[`paint${small}`] = kernel(gpu, `paint${small}`, flags(painting));
 		}
-		const wanted = (this.ready = Promise.all(Object.values(plan).map((j) => j.ready)));
-		const use = () => { this.plan = plan; this.groups.clear(); if (this.unfilled) this.marble(); };
-		if (Object.values(plan).every((j) => j.pipeline)) use();
-		else void wanted.then(() => { if (this.ready === wanted) { use(); this.changed(); } });
+		const wanted = Promise.all(Object.values(plan).map((j) => j.ready));
+		const use = () => {
+			const first = !this.plan.advance;
+			this.plan = plan;
+			this.groups.clear();
+			if (first && o.embedded) this.clear();
+			else if (this.unfilled) this.marble();
+		};
+		if (Object.values(plan).every((j) => j.pipeline)) { this.ready = wanted; use(); }
+		else {
+			const compiled = wanted.then(() => { if (this.ready === compiled) { use(); this.changed(); } });
+			this.ready = compiled;
+		}
 	}
 
 	private group(entry: keyof Plan, extra?: () => Table) {
@@ -310,33 +393,51 @@ export class Sim {
 		pass.end();
 	}
 
-	private write(dt: number, pushes: readonly Push[]) {
+	// writeBuffer copies the bytes immediately. The staging arrays can be reused
+	// even when both GPU slots are still in flight.
+	private readonly frame = new Float32Array(52);
+	private readonly count = new Uint32Array(this.frame.buffer);
+	private readonly strokes = new Float32Array(MAX_SPLATS * SPLAT_FLOATS);
+
+	private write(dt: number, pushes: readonly Push[], moving = false) {
 		const { o, grid, dyeSize, gpu: { device } } = this, area = Math.sqrt(this.aspect), drain = EDGES.map((e) => o.drain?.[e]);
-		const f = new Float32Array(52), settling = o.opening ? Math.max(0, 1 - this.time / o.opening.seconds) : 0;
-		const fade = (o.fade ?? DEFAULTS.fade) * (1 - settling) + (o.opening?.fade ?? 0) * settling;
+		const f = this.frame, settling = o.opening && o.opening.seconds > 0 ? Math.max(0, 1 - this.time / o.opening.seconds) : 0;
+		const fade = this.fade * (1 - settling) + (o.opening?.fade ?? 0) * settling;
 		f.set([grid.w, grid.h, dyeSize.w, dyeSize.h, dt, this.aspect, o.drag ?? DEFAULTS.drag, fade]);
 		// Keeping eddies alive would keep a picture trembling for ever.
 		f.set([Math.min(200, o.swirl ?? DEFAULTS.swirl) * (this.settles ? Math.exp(-this.idle / 2) : 1), Math.sqrt(2 * (o.viscosity ?? 0) * dt) * grid.h, o.heat ? o.heat.cooling ?? 1 : fade, o.sharpness ?? DEFAULTS.sharpness], 8);
 		f.set([...(o.force ?? DEFAULTS.force), o.heat?.lift ?? 0, o.particles?.life ?? 4], 12);
-		f.set([o.turbulence?.strength ?? 0, o.turbulence?.size ?? 0.15, o.turbulence?.period ?? 0.5, this.seed], 16);
+		f.set([o.turbulence?.strength ?? 0, o.turbulence?.size ?? 0.15, o.turbulence?.period ?? 0.5, this.seed % 4096], 16);
 		f.set([o.drift ?? DEFAULTS.drift, this.time, 0, o.stick?.hold ?? 0.95], 20);
 		f.set(this.open(), 24);
 		f.set(drain.map((d) => d?.width ?? 0), 28);
 		f.set(drain.map((d) => (d ? d.keep ** (dt * 60) : 1)), 32);
 		f.set([o.bloom?.threshold ?? 0.6, o.bloom?.knee ?? 0.7, o.bloom?.strength ?? 0, o.rays ?? 0, ...(o.wind ?? DEFAULTS.wind), o.heat ? 1000 : THICKEST, o.stick?.soak ?? 2], 36);
-		f.set([o.fill?.colors.length ?? 0, o.fill?.scale ?? 0.5, o.fill?.stir ?? 0, Math.exp(-this.heal * dt)], 44);
-		new Uint32Array(f.buffer)[22] = pushes.length;
-		const y = pushes.map((q) => (q.dye || q.heat || (o.warp && q.velocity) ? REACH * (q.radius ?? RADIUS) * area : -9)), ends = pushes.map(({ at, from = at }) => [at, from]);
-		const edge = (c: 0 | 1, way: 1 | -1) => way * Math.max(-9, ...ends.flatMap((e, i) => e.map((p) => way * p[c] + (c ? y[i] : y[i] / this.aspect))));
-		f.set([edge(0, -1), edge(1, -1), edge(0, 1), edge(1, 1)], 48);
+		// Exposure halves once per second. The still frame gets the developed pigment.
+		const { develop = 0, scale = .5, stir = 0 } = o.fill ?? {};
+		f.set([develop > 0 ? this.reduced ? 0 : 2 ** (develop - this.time) : -1, scale, stir, Math.exp(-this.heal * dt)], 44);
+		this.count[22] = pushes.length;
+		let left = 9, top = 9, right = -9, bottom = -9;
+		const s = this.strokes;
+		for (let i = 0; i < pushes.length; i++) {
+			const q = pushes[i], { at, from = at, velocity = [0, 0] } = q;
+			const pigment = this.pigment(q), r = Math.max(1e-6, finite(q.radius ?? RADIUS) * area);
+			if (moving) this.brightest += finite(Math.max(q.heat ?? 0, ...pigment.map(Math.abs))) * (o.stick ? 1 + (o.stick.soak ?? 2) : 1);
+			if (q.dye || q.heat || (o.warp && q.velocity)) {
+				const y = REACH * r, x = y / this.aspect;
+				left = Math.min(left, Math.min(from[0], at[0]) - x);
+				top = Math.min(top, Math.min(from[1], at[1]) - y);
+				right = Math.max(right, Math.max(from[0], at[0]) + x);
+				bottom = Math.max(bottom, Math.max(from[1], at[1]) + y);
+			}
+			const offset = i * SPLAT_FLOATS;
+			s.set([...from, ...at, ...velocity, q.velocityBlend ?? 0, r,
+				...pigment, q.dye ? q.dyeBlend ?? 0 : 0, o.heat ? q.heat ?? 0 : q.dye ? DOSE * (q.thicken ?? q.amount ?? 1) : 0, o.heat && q.heat ? q.dyeBlend ?? 0 : 0, Number(q.parabolic ?? false), Number(q.solid ?? false)], offset);
+			for (let j = offset; j < offset + SPLAT_FLOATS; j++) s[j] = finite(s[j]);
+		}
+		f.set([left, top, right, bottom], 48);
 		device.queue.writeBuffer(this.params[this.slot], 0, f);
-		if (!pushes.length) return;
-		const s = new Float32Array(pushes.length * SPLAT_FLOATS);
-		pushes.forEach((q, i) => {
-			s.set([...(q.from ?? q.at), ...q.at, ...(q.velocity ?? [0, 0]), q.velocityBlend ?? 0, (q.radius ?? RADIUS) * area,
-				...this.pigment(q), q.dye ? q.dyeBlend ?? 0 : 0, o.heat ? q.heat ?? 0 : q.dye ? DOSE * (q.thicken ?? q.amount ?? 1) : 0, o.heat && q.heat ? q.dyeBlend ?? 0 : 0, Number(q.parabolic ?? false), Number(q.solid ?? false)], i * SPLAT_FLOATS);
-		});
-		device.queue.writeBuffer(this.splats[this.slot], 0, s.map(finite)); // one NaN would spread over the whole field and stay
+		if (pushes.length) device.queue.writeBuffer(this.splats[this.slot], 0, s, 0, pushes.length * SPLAT_FLOATS);
 	}
 
 	/** Numbers the shaders add up for a dye: light it gives, with `ink` light it takes, and with `warp` how far it pulls the picture. */
@@ -345,24 +446,58 @@ export class Sim {
 		return dye ? rgb(dye).map((c) => (amount ?? 1) * (this.o.ink ? -Math.log(Math.max(0.02, c)) : c)) : [0, 0, 0];
 	}
 
-	private random() { // mulberry32
-		let t = (this.seed += 0x6d2b79f5) | 0;
+	private reseed() {
+		this.seed = (this.o.seed ?? Math.random() * 2 ** 32) >>> 0;
+		this.rewind();
+	}
+
+	private rewind() {
+		this.sites = undefined; // repeat the initial search and its random draws
+		this.stream = this.seed;
+		this.brush = this.seed ^ 0x9e3779b9;
+	}
+
+	random(key: 'stream' | 'brush' = 'stream') { // mulberry32
+		let t = this[key] = (this[key] + 0x6d2b79f5) | 0;
 		t = Math.imul(t ^ (t >>> 15), t | 1);
 		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
 		return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
 	}
 
+	// Dense masks need no auxiliary storage. After eight consecutive misses
+	// on a sparse mask, switch to sampling the wet cells directly.
+	private cell(mask: Uint8Array) {
+		if (!this.sites) {
+			for (let tries = 0; tries < 8; tries++) {
+				const i = Math.floor(this.random() * mask.length);
+				if (mask[i]) return i;
+			}
+			this.sites = [];
+			for (let i = 0; i < mask.length; i++) if (mask[i]) this.sites.push(i);
+		}
+		return this.sites[Math.floor(this.random() * this.sites.length)];
+	}
+
 	private burst(): Push[] {
-		const b = this.o.bursts;
+		const { bursts: b } = this.o, { wet, grid: { w, h } } = this;
 		if (!b || this.time < this.next) return [];
 		this.next = this.time + b.every;
-		return Array.from({ length: b.count ?? 1 }, () => {
-			const r = () => this.random(), turn = r() * 2 * Math.PI, { w, h } = this.grid;
-			let at: [number, number] = [0, 0];
-			for (let i = 0; i < 24; i++) { // until it lands where there is fluid
-				const k = r(), end = b.at ?? [0.1 + 0.8 * r(), 0.1 + 0.8 * r()], start = b.from ?? end;
-				at = [start[0] + (end[0] - start[0]) * k, start[1] + (end[1] - start[1]) * k];
-				if (this.wet?.[Math.floor(at[1] * h) * w + Math.floor(at[0] * w)]) break;
+		if (b.orbit) return jets(b, this.aspect, this.random(), this.o.ink);
+		const mask = !b.at && !b.from && wet;
+		if (mask && !this.sites && !mask.includes(1)) return [];
+		const r = () => this.random();
+		return Array.from({ length: Math.min(MAX_SPLATS, b.count ?? 1) }, () => {
+			const turn = r() * 2 * Math.PI;
+			let at: [number, number];
+			if (mask) {
+				const i = this.cell(mask);
+				at = [(i % w + .5) / w, (Math.floor(i / w) + .5) / h];
+			} else {
+				let left = 24;
+				do {
+					const k = r(), end = b.at ?? [0.1 + 0.8 * r(), 0.1 + 0.8 * r()], start = b.from ?? end;
+					at = [start[0] + (end[0] - start[0]) * k, start[1] + (end[1] - start[1]) * k];
+				} while (wet && b.from && !wet[Math.floor(at[1] * h) * w + Math.floor(at[0] * w)] && --left);
 			}
 			return {
 				at, velocity: b.velocity ?? [2 * Math.cos(turn), 2 * Math.sin(turn)],
@@ -388,17 +523,20 @@ export class Sim {
 	solve(pass: GPUComputePassEncoder, dt: number, pushes: readonly Push[] = []): boolean {
 		const { plan, grid: { w, h }, velocity, dye, pressure, shelf, haze, o, flip, turn } = this;
 		if (this.compiling) return false;
+		if (dt && !this.time && o.embedded && o.splats) pushes = [...o.splats, ...pushes];
 		if (dt) this.time += dt;
 		this.slot = 1 - this.slot;
 		const all = dt ? [...pushes, ...this.burst(), ...(o.sources ?? []).map((s) => this.flow(s, dt))].slice(0, MAX_SPLATS) : [];
 		this.idle = all.some(stirs) ? 0 : this.idle + dt;
-		for (const s of all) this.brightest += Math.max(s.heat ?? 0, ...this.pigment(s).map(Math.abs)) * (o.stick ? 1 + (o.stick.soak ?? 2) : 1);
-		this.brightest /= 1 + (o.fade ?? DEFAULTS.fade) * (1 - (o.stick ? o.stick.hold ?? 0.95 : 0)) * dt;
-		this.write(dt, all);
+		this.write(dt, all, true);
+		this.brightest /= 1 + this.fade * (1 - (o.stick ? o.stick.hold ?? 0.95 : 0)) * dt;
 		// The dye the last frame started from, not the one it may still be drawing. Heat, sparks and glow lag a frame, which nobody can see.
-		const D = dye[1 - flip], solving = () => ({ 2: velocity[2], 6: pressure[1 - turn], 13: velocity[1 - turn], 18: pressure[turn] });
+		const D = dye[1 - flip];
+		const solving = (phase = 1) => ({
+			2: velocity[turn], 3: D, 6: pressure[1 - turn], 13: velocity[1 - turn], 18: pressure[turn], 22: this.phases[phase]
+		});
 		if (dt) {
-			this.run(pass, 'advance', (w + 1) / 8, (h + 1) / 8, () => ({ 2: velocity[turn], 3: D, 13: velocity[2] }));
+			this.run(pass, 'advance', (w + 1) / 8, (h + 1) / 8, () => solving(0));
 			this.run(pass, 'lower', w / 16, h / 16, solving);
 			this.run(pass, 'middle', w / 32, h / 32);
 			this.run(pass, 'upper', w / 16, h / 16, solving);
@@ -413,7 +551,7 @@ export class Sim {
 			this.bend = 1 - this.bend;
 		}
 		if (dt && plan.carry && !this.faint) {
-			this.run(pass, 'carry', this.dyeSize.w / 8, this.dyeSize.h / 8, () => ({ 2: velocity[1 - turn], 3: dye[flip], 13: D }));
+			this.run(pass, 'carry', this.dyeSize.w / 8, this.dyeSize.h / 8, () => ({ ...solving(2), 2: velocity[1 - turn], 3: dye[flip], 13: D }));
 			this.flip = 1 - flip;
 		}
 		if (dt) this.turn = 1 - turn;
@@ -421,8 +559,9 @@ export class Sim {
 	}
 
 	/** Whether the shaders for this look and size are still on their way. */
-	get compiling() { const { plan } = this; return !plan.advance || Boolean(plan.both ?? plan.bothSmall) !== this.fused || Boolean(plan.both ?? plan.paint) !== this.drawn; }
+	get compiling() { const { plan } = this; return this.pendingCopy || !plan.advance || Boolean(plan.both ?? plan.bothSmall) !== this.fused || Boolean(plan.both ?? plan.paint) !== this.drawn; }
 
+	private get fade() { return Number.isFinite(this.o.fade) ? this.o.fade! : DEFAULTS.fade; }
 	/** No painted dye left to see. */
 	private get faint() { return this.brightest < 0.5 / 255; }
 	/** How fast marbling, or a picture that is carried along, finds its way back, per second. */
@@ -432,7 +571,8 @@ export class Sim {
 	/** Nothing left to see, or nothing that still moves. */
 	get blank() {
 		const { o } = this;
-		return this.faint && (marbled(o) || o.warp ? this.settles && this.idle * Math.min(o.drag ?? DEFAULTS.drag, o.warp ? o.fade ?? DEFAULTS.fade : this.heal) > 8 : true);
+		if (o.sources?.length || o.bursts || o.particles || o.palette?.by === 'speed') return false;
+		return this.faint && (!o.fill?.develop || this.time > o.fill.develop + 9) && (marbled(o) || o.warp ? this.settles && this.idle * Math.min(o.drag ?? DEFAULTS.drag, o.warp ? o.fade ?? DEFAULTS.fade : this.heal) > 8 : true);
 	}
 
 	/** The dye itself, for effects that draw it their own way. */
@@ -470,11 +610,16 @@ export class Sim {
 		if (both) this.flip = 1 - this.flip;
 	}
 
-	clear() {
+	clear(reduced = false) {
+		this.reduced = reduced;
 		const encoder = this.gpu.device.createCommandEncoder();
 		for (const view of [...this.velocity, ...this.dye, ...this.folds.map((t) => t.createView())]) encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store' }] }).end();
 		for (const p of this.pressure) encoder.clearBuffer(p);
-		this.time = this.next = this.idle = this.brightest = 0;
+		if (this.dots) encoder.clearBuffer(this.dots);
+		this.time = this.next = this.brightest = 0;
+		// A resting fill is already baked. No advection until its first stroke.
+		this.idle = this.o.fill && !this.o.fill.stir ? Infinity : 0;
+		this.rewind();
 		this.gpu.device.queue.submit([encoder.finish()]);
 		if (this.o.embedded) this.marble();
 	}
@@ -486,7 +631,7 @@ export class Sim {
 		if (this.unfilled || !(fill || marbled(o))) return;
 		const encoder = this.gpu.device.createCommandEncoder(), level = (baseMipLevel: number) => marbling.createView({ baseMipLevel, mipLevelCount: 1 });
 		if (drawn) {
-			this.write(1 / 60, fill.colors.slice(0, MAX_SPLATS).map((dye) => ({ at: [0, 0], dye })));
+			this.write(1 / 60, fill.colors.slice(0, MAX_SPLATS).map((dye) => ({ at: [0, 0], dye })), embedded);
 			this.draw(encoder, embedded ? this.dye[this.flip] : level(0), job!, this.group('fill'));
 		}
 		for (let i = 1; i < marbling.mipLevelCount; i++) this.draw(encoder, level(i), copy!, copy!.bind({ 1: this.gpu.sampler, 3: level(i - 1) }));
@@ -499,6 +644,7 @@ export class Sim {
 	}
 
 	destroy() {
+		this.ready = Promise.resolve(); // invalidate any compilation still in flight
 		for (const x of [...this.owned, ...this.params, ...this.splats, this.lookData]) x.destroy();
 	}
 }

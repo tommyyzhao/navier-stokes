@@ -37,9 +37,7 @@ function trace(c: OffscreenCanvasRenderingContext2D, s: Plain, w: number, h: num
 		path.addPath(new Path2D(s.d), new DOMMatrix([sx, 0, 0, sy, (w - vw * sx) / 2 - vx * sx + (s.dx ?? 0) * w, (h - vh * sy) / 2 - vy * sy + (s.dy ?? 0) * h]));
 		c.fill(path, s.invert ? 'evenodd' : s.rule);
 	} else if (s.type === 'lines') {
-		c.scale(w / s.width, w / s.width);
-		Object.assign(c, { font: s.font, letterSpacing: s.spacing, direction: s.way, textAlign: 'left' });
-		for (const [text, x, y] of s.lines) c.fillText(text, x, y);
+		drawLines(c, s);
 	} else if (s.type === 'text') {
 		if (s.invert) { c.fill(); c.globalCompositeOperation = 'destination-out'; }
 		c.font = (s.font ?? 'bold 1px sans-serif').replace(/[\d.]+(px|r?em|%)/, `${(s.size ?? 0.8) * h}px`);
@@ -61,12 +59,14 @@ export function resolve(s: Shape, host: Element, canvas: Element): Shape {
 	if (s === 'text') return lines(host, frame);
 	const found = s === 'box' ? host : typeof s.element === 'string' ? document.querySelector(s.element) : s.element, pad = s === 'box' ? 0 : s.pad ?? 0;
 	if (!found) return { type: 'rect', x: 0, y: 0, w: 0, h: 0 };
-	const r = found.getBoundingClientRect(), radius = Math.min((parseFloat(getComputedStyle(found).borderTopLeftRadius) || 0), r.width / 2, r.height / 2) + pad;
+	// The drawing buffer covers the padding box. A native border must not
+	// move the glass bevel beyond the drawable edge.
+	const r = s === 'box' ? frame : found.getBoundingClientRect(), radius = Math.min((parseFloat(getComputedStyle(found).borderTopLeftRadius) || 0), r.width / 2, r.height / 2) + pad;
 	return { type: 'rect', page: true, x: (r.x - pad - frame.x) / frame.width, y: (r.y - pad - frame.y) / frame.height, w: (r.width + 2 * pad) / frame.width, h: (r.height + 2 * pad) / frame.height, radius: radius / frame.height, invert: s === 'box' ? undefined : s.invert };
 }
 
 /** The element's own text where the browser laid it out, one entry per line. */
-function lines(host: Element, frame: DOMRect): Shape {
+function lines(host: Element, frame: DOMRect): Extract<Plain, { type: 'lines' }> {
 	const style = getComputedStyle(host), out: [string, number, number][] = [], c = new OffscreenCanvas(1, 1).getContext('2d')!, range = document.createRange();
 	// ponytail: one font for the whole element, no vertical text; mark up differently styled parts as elements of their own.
 	const font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`, spacing = style.letterSpacing === 'normal' ? '0px' : style.letterSpacing;
@@ -87,6 +87,24 @@ function lines(host: Element, frame: DOMRect): Shape {
 		}
 	}
 	return { type: 'lines', way: (style.direction || 'inherit') as CanvasDirection, font, spacing, width: frame.width, lines: out };
+}
+
+function drawLines(c: OffscreenCanvasRenderingContext2D, s: ReturnType<typeof lines>) {
+	c.scale(c.canvas.width / s.width, c.canvas.width / s.width);
+	Object.assign(c, { font: s.font, letterSpacing: s.spacing, direction: s.way, textAlign: 'left' });
+	for (const [text, x, y] of s.lines) c.fillText(text, x, y);
+}
+
+/** Enamel and engraving need coverage in red and blurred relief in green.
+ * Reuse the coverage for the shadow instead of drawing the text twice. */
+export function letterMask(host: HTMLElement, canvas: HTMLCanvasElement, blur: number) {
+	const { width, height } = canvas, mask = new OffscreenCanvas(width, height), c = mask.getContext('2d')!;
+	c.fillStyle = '#f00';
+	drawLines(c, lines(host, canvas.getBoundingClientRect()));
+	c.resetTransform();
+	Object.assign(c, { globalCompositeOperation: 'lighter', shadowColor: '#0f0', shadowBlur: blur, shadowOffsetX: width });
+	c.drawImage(mask, -width, 0);
+	return mask;
 }
 
 /** Three grey pictures in one: red = where fluid may be, green = `marks`, blurred over `soft` pixels, blue = red blurred over `blur` pixels, for a glass rim. */

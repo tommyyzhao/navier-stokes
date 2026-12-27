@@ -5,7 +5,9 @@ export interface Job { pipeline?: GPUComputePipeline | GPURenderPipeline; readon
 
 /** Canvases with more pixels than this are cheaper to draw than to write from a compute pass (M1 Max: about 40 µs for the pass against 60 µs per million pixels). */
 export const LARGE = { pixels: 6e5 };
-export const isLarge = (width: number, height: number) => width * height > LARGE.pixels;
+// On WebKit a storage-texture write adds a second expensive Metal translation
+// to a sampling shader. Share the render variant across all canvas sizes.
+export const isLarge = (width: number, height: number) => compiling.stops || width * height > LARGE.pixels;
 
 export interface Gpu {
 	device: GPUDevice;
@@ -50,7 +52,15 @@ async function open(): Promise<Gpu | null> {
 			const key = entryPoint + JSON.stringify([constants, targets]) + code, known = jobs.get(key);
 			if (known) return known;
 			let module = modules.get(code);
-			if (!module) modules.set(code, (module = device.createShaderModule({ code: code.replaceAll('CANVAS', format) })));
+			if (!module) {
+				// Chrome's compatibility backend on the Redmi lost the second
+				// half of 256-lane tiles after a single shared-memory barrier.
+				// Fence both memory spaces there. Core WebGPU keeps the lean path.
+				let source = code.replaceAll('CANVAS', format);
+				if (!device.features.has('core-features-and-limits'))
+					source = source.replaceAll('workgroupBarrier();', 'storageBarrier();workgroupBarrier();');
+				modules.set(code, (module = device.createShaderModule({ code: source })));
+			}
 			const pipeline: Promise<GPUComputePipeline | GPURenderPipeline> = targets
 				? device.createRenderPipelineAsync({
 					layout: 'auto', vertex: { module, entryPoint: vertex, buffers: vertex === 'spark' ? [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] }] : [] }, primitive: { topology: vertex === 'corner' ? 'triangle-list' : 'triangle-strip' },

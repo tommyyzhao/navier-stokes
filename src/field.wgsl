@@ -13,7 +13,7 @@ struct Params {
 	open: vec4f, edgeWidth: vec4f, edgeKeep: vec4f, // left, right, top, bottom; keep is per step
 	bloom: vec3f, rays: f32, // threshold, knee, strength
 	wind: vec2f, ceiling: f32, soak: f32, // ceiling of dye alpha; soak: extra dye taken up where it sticks
-	fill: vec4f, // colours, scale, stir, share of the folds that is left after a step
+	fill: vec4f, // exposure (-1 when disabled), scale, stir, share of the folds that is left after a step
 	wet: vec4f, // corners of the box new dye lands in, uv
 }
 struct Splat {
@@ -72,6 +72,16 @@ fn seenAt(uv: vec2f, level: f32) -> vec4f { // painted dye and the marbling belo
 }
 fn seen(uv: vec2f) -> vec4f { return seenAt(uv, 0); }
 
+// Thermal emission is light, never more dye. Glow and paint see the same excitation, with no extra pass.
+// Normalised T = (1 + 5 * heat) / 6. A Boltzmann factor exp(5 * (1 - 1/T)) keeps cool filaments
+// visible after mixing. This is an artistic response curve, not a calibrated emission spectrum.
+override EMISSION = false;
+fn emitted(x: vec4f) -> vec3f {
+	if (!EMISSION) { return x.rgb; }
+	let h = clamp(x.a, 0, 1);
+	return x.rgb * exp(25 * (h - 1) / (1 + 5 * h));
+}
+
 // ---- moving the dye: advect, inject, fade
 fn cubic(D: texture_2d<f32>, q: vec2f) -> vec4f { // Catmull-Rom clamped to the four donors: crisp, cannot ring
 	let t = vec2f(textureDimensions(D)); let x = q * t - .5; let i = floor(x); let f = x - i; let s = 1 / t;
@@ -92,7 +102,7 @@ fn moved(uv: vec2f, i: vec2i) -> Moved {
 	if (cover <= 0) { return Moved(vec4f(0), uv); }
 	var q = back(uv * P.grid) / P.grid; if (STICK) { q = mix(q, uv, grip); } // the flow does not move dye that clings
 	if (MASK && textureSampleLevel(C, S, q, 0).r < .5) { q = uv; } // never pull emptiness out of a wall
-	var x = dye(q); if (SHARP) { x = mix(x, cubic(D, q), P.sharp); }
+	var x = dye(q); if (SHARP && P.sharp > 0) { x = mix(x, cubic(D, q), P.sharp); }
 	x /= 1 + vec4f(vec3f(P.fade), P.cool) * P.dt * (1 - grip * P.hold);
 	if (STICK) { x *= min(1, (.15 + grip) / (.15 + textureSampleLevel(C, S, q, 0).g)); } // dye piles up there, and would flood the rest when stirred. A ratio, so the size of a step does not show
 	if (all(uv > P.wet.xy) && all(uv < P.wet.zw)) { for (var k = 0u; k < P.count; k++) { // looking at every splat from every pixel would cost more than the rest

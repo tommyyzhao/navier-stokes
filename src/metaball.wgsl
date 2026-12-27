@@ -1,5 +1,5 @@
 struct Body { box: vec4f, a: vec4f, b: vec4f, more: vec4f, lean: vec4f, bend: vec4f, last: vec4f } // centre, half size; ripples; corner radius, extra size, focus, spare; how a dragged body is out of shape, see soft.ts
-struct Drop { at: vec4f, v: vec4f } // place, radius, bridge; velocity
+struct Drop { at: vec4f, v: vec4f } // place, radius, bridge; velocity, mercury
 struct Look {
 	size: vec2f, density: f32, dark: f32, // CSS pixels; canvas pixels per CSS pixel
 	accent: vec4f, light: vec4f, // where the pointer bends the light, whether there is a label, bridge between bodies
@@ -48,7 +48,9 @@ fn solid(p: vec2f, b: Body) -> vec3f {
 	return d;
 }
 fn tear(p: vec2f, o: Drop) -> vec3f { // round at rest, trailing a tail when fast
-	let speed = length(o.v.xy); let s = smoothstep(24, 760, speed); let tail = -o.v.xy / max(speed, 1e-3) * o.at.z * 1.6 * s; let q = p - o.at.xy;
+	// A detached bead rounds up on its own capillary time scale. Do not
+	// stretch the small mercury satellites into streaks just because they fly.
+	let speed = length(o.v.xy); let s = smoothstep(24, 760, speed) * mix(1., .35 * smoothstep(0, 6, o.at.z), o.v.z); let tail = -o.v.xy / max(speed, 1e-3) * o.at.z * 1.6 * s; let q = p - o.at.xy;
 	let t = clamp(dot(q, tail) / max(dot(tail, tail), 1e-4), 0, 1); let e = q - tail * t; let l = max(length(e), 1e-4);
 	return vec3f(l - o.at.z * mix(1 - .14 * s, 1 - .78 * s, t), e / max(l, o.at.z * .7)); // flat on top, or its middle shows as a crease
 }
@@ -92,10 +94,22 @@ fn look(at: vec2f) -> vec4f {
 	let fresnel = .04 + .96 * pow(max(1 - n.z, 0), 3.3); let dome = sqrt(1 - pow(1 - clamp(depth / R, 0, 1), 2)); let accent = K.accent.rgb;
 	let lip = pow(rim, 2.2) * smoothstep(-.12, .89, dot(g, vec2f(-.41, .87))); let edge = smoothstep(2.4, 0, depth);
 	var cavity = 0.;
+	if (LOOK == 1) {
+		// Detached drops have their own radius of curvature. Flatten the crown
+		// on a constrained pill so its horizon falls below the lettering.
+		for (var i = 0u; i < K.drops; i++) {
+			let o = K.drop[i].at; let gap = distance(p, o.xy) - o.z;
+			if (o.w >= 0 && gap < near) { R = max(o.z, .01); near = gap; }
+		}
+		let q = pow(1 - clamp(depth / R, 0, 1), mix(1., 1.75, smoothstep(6, 18, R)));
+		n = normalize(vec3f(g * q, sqrt(max(.012, 1 - q * q))));
+	}
 	if (LOOK == 1 && K.light.z > 0) { // text pressed into the metal
-		let sheet = vec2f(textureDimensions(label)) / K.density; let uv = (p - K.sway) / sheet; let e = 1.4 / sheet; let t = textureSampleLevel(label, S, uv, 0);
+		let sheet = vec2f(textureDimensions(label)) / K.density; let uv = (p - K.sway) / sheet; let e = .8 / sheet; let t = textureSampleLevel(label, S, uv, 0);
 		let h = vec2f(textureSampleLevel(label, S, uv + vec2f(e.x, 0), 0).g - textureSampleLevel(label, S, uv - vec2f(e.x, 0), 0).g, textureSampleLevel(label, S, uv - vec2f(0, e.y), 0).g - textureSampleLevel(label, S, uv + vec2f(0, e.y), 0).g);
-		n = normalize(n + vec3f(h * .25, 0)); cavity = t.r;
+		// Red is coverage, green is a rounded height profile. For a recess
+		// the normal tilts towards the ink. Both walls reflect the same room.
+		n = normalize(n + vec3f(h * .94, 0)); cavity = t.r;
 	}
 	let shine = max(dot(n, key), 0); let spec = pow(shine, 34); let broad = pow(shine, 7); let back = pow(max(dot(n, fill), 0), 14); let room = studio(vec3f(2 * n.z * n.xy, 2 * n.z * n.z - 1));
 	var c = vec3f(0); var a = 1.;
@@ -104,11 +118,14 @@ fn look(at: vec2f) -> vec4f {
 		let own = .45 * K.accent.a; let wash = mix(mix(vec3f(.99, .985, .975), accent, .14 + own), mix(vec3f(.18, .22, .3), accent, .22 + own), K.dark); let glow = pow(rim, 1.4) * smoothstep(-.2, .85, dot(g, vec2f(.45, -.82))) * .55;
 		c = wash * (.62 + .38 * broad) + room * (.28 + .58 * fresnel) + rainbow + vec3f(1, .99, .97) * (spec * .95 + lip * .82 + glow * .52 + back * .22);
 		c = mix(c, mix(vec3f(.28, .25, .22), vec3f(.88, .93, 1), K.dark), edge * mix(.28, .36, K.dark));
-		let clear = mix(.24, .3, K.dark); a = min(clear + (.86 - clear) * pow(rim, 1.45) + spec * .52 + lip * .42 + edge * .35, .96);
+		let clear = mix(.24, .3, K.dark); a = clamp(clear + (.86 - clear) * pow(rim, 1.45) + spec * .52 + lip * .42 + edge * .35, clamp(K.lens.w, 0., .96), .96);
 	} else if (LOOK == 1) {
-		c = room * mix(vec3f(.95, .97, 1), accent, .06); c = mix(c, vec3f(.05, .06, .1) * (.8 + .2 * c), cavity * .92);
+		let metal = mix(vec3f(.9, .92, .96), accent, .06);
+		let grazing = pow(max(1 - n.z, 0), 5);
+		c = room * mix(metal, vec3f(1), grazing);
 		let glint = pow(rim, 2.6) * smoothstep(0, .9, dot(g, vec2f(-.38, .88)));
-		c = mix(c, vec3f(.09, .1, .13), pow(max(1 - n.z, 0), 2.4) * .46 * (1 - glint)) + (spec * .92 + glint * .72 + back * .24) * (1 - cavity);
+		c = mix(c, vec3f(.09, .1, .13), pow(max(1 - n.z, 0), 2.4) * .46 * (1 - glint)) + spec * .64 + glint * .62 + back * .19;
+		c *= 1 - .66 * cavity;
 		c = clamp(c, vec3f(0), vec3f(1)); c = mix(c, c * c * (3 - 2 * c), .24);
 	} else if (LOOK == 2) { // light is absorbed on its way through the gel, and gathers at the far rim
 		let base = max(accent, vec3f(.06)); let through = exp(-((1 - base) * 1.45 + .18) * (.45 + 1.15 * dome));

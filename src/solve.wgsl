@@ -1,3 +1,5 @@
+// Extra cells around each 16x16 tile, one more than the final pressure sweeps.
+const HALO = 5;
 struct Level { w: i32, h: i32, r: i32, row: i32, edges: vec4f } // middle grid, its cells per coarsest cell, row length of G, openness of the four edges
 @group(0) @binding(6) var<storage, read_write> p: array<f32>; // pressure
 @group(0) @binding(7) var<storage, read_write> b: array<f32>; // divergence
@@ -13,8 +15,12 @@ struct Level { w: i32, h: i32, r: i32, row: i32, edges: vec4f } // middle grid, 
 @group(0) @binding(17) var<storage, read_write> dots: array<vec4f>;
 @group(0) @binding(18) var<storage, read> pr: array<f32>;
 
+// The pressure passes only read exact face values. A linear scratch
+// buffer avoids a texture round trip and retains full precision until projection.
+@group(0) @binding(21) var<storage, read_write> tentative: array<vec2f>;
+
 const LIMIT = 60.0;
-override STIRRED = false; override SWIRL = true; override VISCOUS = false; override OPEN = false;
+override STIRRED = false; override SWIRL = true; override VISCOUS = false;
 
 fn unpack(x: u32) -> vec4f { return vec4f(vec4u(x, x >> 8, x >> 16, x >> 24) & vec4u(255)) / 64; }
 
@@ -73,14 +79,18 @@ fn sponge(x: f32, uv: vec2f, c: i32) -> f32 {
 	let k = max(max(e[2 - 2 * c], e[3 - 2 * c]), select(e[2 * c + 1], e[2 * c], d > 0));
 	return P.wind[c] + d * exp(-12 * P.dt * k * k);
 }
-@compute @workgroup_size(8, 8) fn advance(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) at: u32) {
+@compute @workgroup_size(8, 8) fn advance(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) at: u32) { moveVelocity(g, l, at); }
+fn moveVelocity(g: vec3u, l: vec3u, at: u32) {
 	let i = vec2i(g.xy); let n = vec2i(P.grid); let j = vec2i(l.xy);
 	if (SWIRL) { for (var t = at; t < 144; t += 64) { spin[t] = curl(i - j + vec2i(i32(t % 12), i32(t / 12)) - 2, n); } }
 	workgroupBarrier();
 	if (any(i > n)) { return; }
 	var r = vec2f(0); let open = openFaces(i, n);
+	// The bounds are already uniform. Sharing this pipeline avoids a second
+	// cold velocity compile when closed controls sit beside an open flow.
+	let boundary = any(P.open != vec4f(0));
 	for (var c = 0; c < 2; c++) {
-		if (open[c] == 0) { if (OPEN) { r[c] = fixed(i, n, c); } continue; }
+		if (open[c] == 0) { if (boundary) { r[c] = fixed(i, n, c); } continue; }
 		let q = vec2f(i) + select(vec2f(.5, 0), vec2f(0, .5), c == 0);
 		let uv = q / P.grid; let source = back(q); var x = 0.;
 		if (VISCOUS) { // spreading over sqrt(2 nu dt) where the fluid came from; adding a Laplacian here at the arrival cell instead blows up beyond one cell per step
@@ -96,7 +106,7 @@ fn sponge(x: f32, uv: vec2f, c: i32) -> f32 {
 			x = clamp(x + push * P.dt, min(min(four.x, four.y), min(four.z, four.w)), max(max(four.x, four.y), max(four.z, four.w)));
 		}
 		x /= 1 + P.drag * P.dt;
-		if (P.time <= P.dt) { x += P.wind[c]; if (STIRRED) { x += P.fill.z * currents(uv)[c]; } } // first step: already moving
+		if (P.time <= P.dt) { x += P.wind[c]; if (STIRRED && P.fill.z != 0) { x += P.fill.z * currents(uv)[c]; } } // first step: already moving
 		var f = P.accel[c];
 		if (STIRRED) {
 			if (P.buoyancy != 0 && c == 1) { f -= P.buoyancy * (textureSampleLevel(D, S, uv, 0).a); }
@@ -104,13 +114,13 @@ fn sponge(x: f32, uv: vec2f, c: i32) -> f32 {
 			if (P.drift > 0) { f += P.drift * currents(uv)[c]; }
 		}
 		x += f * P.dt;
-		if (OPEN) { x = sponge(x, uv, c); }
+		if (boundary) { x = sponge(x, uv, c); }
 		for (var k = 0u; k < P.count; k++) {
 			let s = splats[k]; let a = splatWeight(s, uv); if (a > 0) { x = mixIn(vec3f(x), vec3f(s.v[c]), s.vk, a).x; }
 		}
 		r[c] = clamp(x, -LIMIT, LIMIT);
 	}
-	textureStore(out, i, half(vec4f(r, 0, 0), vec2u(i)));
+	tentative[i.y * (n.x + 1) + i.x] = r;
 }
 
 // ---- pressure: sum(k * (neighbour - p)) = divergence, warm-started from the last frame, on three grids.
@@ -129,7 +139,7 @@ fn inside(c: vec2i, n: vec2i) -> bool { return all(c >= vec2i(0)) && all(c < n);
 	workgroupBarrier();
 	let c = vec2i(g.xy) * 16 + vec2i(l.xy); let j = c.y * n.x + c.x; var r = 0.;
 	if (inside(c, n) && w[j] != 0) {
-		let a = textureLoad(V, c, 0); let d = textureLoad(V, c + vec2i(1, 0), 0).x - a.x + textureLoad(V, c + vec2i(0, 1), 0).y - a.y;
+		let f = j + c.y; let a = tentative[f]; let d = tentative[f + 1].x - a.x + tentative[f + n.x + 1].y - a.y;
 		let k = unpack(w[j]); let t = (l.y + 1) * N + l.x + 1; b[j] = d;
 		r = d - dot(k, vec4f(tp[t - 1], tp[t + 1], tp[t - N], tp[t + N]) - tp[t]);
 	}
@@ -210,9 +220,12 @@ fn correction(c: vec2i) -> f32 {
 	}
 	return select(0., s / u, u > 0);
 }
-@compute @workgroup_size(16, 16) fn upper(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) i: u32) {
+@compute @workgroup_size(16, 16) fn upper(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) i: u32) { project(g, i, 256); }
+// The tile is always 16 by 16. The shared pipeline assigns four cells
+// per lane so that advection can keep its 8 by 8 workgroup.
+fn project(g: vec3u, i: u32, lanes: u32) {
 	let n = vec2i(L.w, L.h) * 4;
-	for (var t = i; t < T * T; t += 256) {
+	for (var t = i; t < T * T; t += lanes) {
 		let c = vec2i(g.xy) * 16 + vec2i(i32(t % T), i32(t / T)) - HALO; if (!inside(c, n)) { continue; } // workgroup memory starts at zero
 		let j = c.y * n.x + c.x; let k = w[j]; if (k == 0) { continue; }
 		tk[t] = k; tb[t] = b[j]; tp[t] = pr[j] + correction(c);
@@ -220,26 +233,30 @@ fn correction(c: vec2i) -> f32 {
 	for (var ring = 1u; ring < HALO; ring++) {
 		workgroupBarrier();
 		let m = T / 2 - ring;
-		for (var j = i; j < m * (T - 2 * ring); j += 256) {
+		for (var j = i; j < m * (T - 2 * ring); j += lanes) {
 			let y = ring + j / m; let t = y * T + ring + 2 * (j % m) + (y & 1);
 			let k = unpack(tk[t]); let d = dot(k, vec4f(1)); if (d > 0) { tp[t] = (dot(k, vec4f(tp[t - 1], tp[t + 1], tp[t - T], tp[t + T])) - tb[t]) / d; }
 		}
 	}
 	workgroupBarrier();
-	let c = vec2i(g.xy) * 16 + vec2i(l.xy); if (!inside(c, n)) { return; } let t = (l.y + HALO) * T + l.x + HALO; let x = tp[t]; let k = unpack(tk[t]);
-	// Beyond an open edge the ghost is -p, which puts 0 on the face.
-	let near = select(vec4f(-x), vec4f(tp[t - 1], tp[t + 1], tp[t - T], tp[t + T]), vec4<bool>(c.x > 0, (c.x < n.x - 1), c.y > 0, (c.y < n.y - 1)));
-	let d = (near - x) * step(vec4f(1e-3), k); let a = textureLoad(V, c, 0).xy;
-	let right = c + vec2i(1, 0); let below = c + vec2i(0, 1);
-	let u = vec2f(a.x + d.x, textureLoad(V, right, 0).x - d.y); let v = vec2f(a.y + d.z, textureLoad(V, below, 0).y - d.w);
-	p[c.y * n.x + c.x] = x;
-	textureStore(out, c, half(vec4f(u.x, v.x, .5 * vec2f(u.x + u.y, v.x + v.y)), vec2u(c)));
-	if (right.x == n.x) { textureStore(out, right, vec4f(u.y, 0, 0, 0)); }
-	if (below.y == n.y) { textureStore(out, below, vec4f(0, v.y, 0, 0)); }
+	for (var lane = i; lane < 256; lane += lanes) {
+		let l = vec2u(lane % 16, lane / 16);
+		let c = vec2i(g.xy) * 16 + vec2i(l); if (!inside(c, n)) { continue; } let t = (l.y + HALO) * T + l.x + HALO; let x = tp[t]; let k = unpack(tk[t]);
+		// Beyond an open edge the ghost is -p, which puts 0 on the face.
+		let near = select(vec4f(-x), vec4f(tp[t - 1], tp[t + 1], tp[t - T], tp[t + T]), vec4<bool>(c.x > 0, (c.x < n.x - 1), c.y > 0, (c.y < n.y - 1)));
+		let d = (near - x) * step(vec4f(1e-3), k); let f = c.y * (n.x + 1) + c.x; let a = tentative[f];
+		let right = c + vec2i(1, 0); let below = c + vec2i(0, 1);
+		let u = vec2f(a.x + d.x, tentative[f + 1].x - d.y); let v = vec2f(a.y + d.z, tentative[f + n.x + 1].y - d.w);
+		p[c.y * n.x + c.x] = x;
+		textureStore(out, c, half(vec4f(u.x, v.x, .5 * vec2f(u.x + u.y, v.x + v.y)), vec2u(c)));
+		if (right.x == n.x) { textureStore(out, right, vec4f(u.y, 0, 0, 0)); }
+		if (below.y == n.y) { textureStore(out, below, vec4f(0, v.y, 0, 0)); }
+	}
 }
 
 // ---- moving the dye here instead of in the render pass, for looks whose canvas is finer than the dye
-@compute @workgroup_size(8, 8) fn carry(@builtin(global_invocation_id) g: vec3u) {
+@compute @workgroup_size(8, 8) fn carry(@builtin(global_invocation_id) g: vec3u) { moveDye(g); }
+fn moveDye(g: vec3u) {
 	if (all(vec2f(g.xy) < P.dye)) { textureStore(out, g.xy, half(moved((vec2f(g.xy) + .5) / P.dye, vec2i(g.xy)).x, g.xy)); }
 }
 
@@ -255,7 +272,7 @@ var<workgroup> tile: array<array<vec4f, 256>, 2>;
 fn shelf(s: u32, n: vec2f) -> vec2f { return select(vec2f(n.x * (1.5 - exp2(1 - f32(s))), n.y * .5), select(vec2f(n.x, 0), vec2f(0), s == 0), s < 2); }
 @compute @workgroup_size(16, 16) fn glow(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) o: vec3u, @builtin(local_invocation_index) i: u32) {
 	let n = vec2f(textureDimensions(out)) / vec2f(1.5, 1); let uv = (vec2f(g.xy) + .5) / n; let e = .25 / n;
-	let c = max(.25 * (seen(uv - e) + seen(uv + e) + seen(uv + vec2f(e.x, -e.y)) + seen(uv + vec2f(-e.x, e.y))).rgb, vec3f(0));
+	let c = max(.25 * (emitted(seen(uv - e)) + emitted(seen(uv + e)) + emitted(seen(uv + vec2f(e.x, -e.y))) + emitted(seen(uv + vec2f(-e.x, e.y)))), vec3f(0));
 	let m = top(c); let k = P.bloom.x * P.bloom.y + 1e-4; let q = clamp(m - P.bloom.x + k, 0, 2 * k);
 	let x = vec4f(c * max(q * q / (4 * k), m - P.bloom.x) / max(m, 1e-4), 1 - clamp(m * 20, 0, .8));
 	tile[0][i] = x; textureStore(out, g.xy, x);
@@ -280,7 +297,8 @@ fn blurred(s: u32, uv: vec2f, n: vec2f) -> vec3f { // B-spline through four bili
 	for (var s = 1u; s < 5; s++) { c += blurred(s, uv, n); }
 	var q = uv; let step = (q - .5) * .3 / 16; var k = P.rays; var r = textureLoad(D, g.xy, 0).a;
 	for (var i = 0; i < 16; i++) { q -= step; r += textureSampleLevel(D, S, clamp(q * n, vec2f(.5), n - .5) / (n * vec2f(1.5, 1)), 0).a * k; k *= .95; }
-	textureStore(out, g.xy, vec4f(toSrgb(c * P.bloom.z), r * .7));
+	let light = c * P.bloom.z;
+	textureStore(out, g.xy, vec4f(select(toSrgb(light), light, EMISSION), r * .7));
 }
 
 // ---- sparks: uv, age and speed of each; carried by the flow, reborn where there is dye
@@ -292,7 +310,10 @@ fn random(seed: vec3u) -> vec3f { // pcg3d
 }
 @compute @workgroup_size(64) fn sparks(@builtin(global_invocation_id) g: vec3u) {
 	if (g.x >= arrayLength(&dots)) { return; }
-	var x = dots[g.x]; let v = vel(x.xy * P.grid);
+	var x = dots[g.x];
+	// New and reset buffers are zero. Scatter them here, without a full CPU upload.
+	if (all(x == vec4f(0))) { x.z = 10; }
+	let v = vel(x.xy * P.grid);
 	x = vec4f(x.xy + P.dt * v / vec2f(P.aspect, 1), x.z + P.dt / P.life, length(v)); let old = x.z;
 	if (old >= 1 || any(x.xy < vec2f(0)) || any(x.xy > vec2f(1)) || textureSampleLevel(C, S, x.xy, 0).r < .5) {
 		var best = -1.; // of eight random places, the one with most dye
@@ -302,4 +323,12 @@ fn random(seed: vec3u) -> vec3f { // pcg3d
 		}
 	}
 	dots[g.x] = x;
+}
+
+// Uniform across the dispatch, including every barrier in the selected phase.
+@group(0) @binding(22) var<uniform> phase: u32;
+@compute @workgroup_size(8, 8) fn evolve(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) i: u32, @builtin(workgroup_id) tileId: vec3u) {
+	if (phase == 0) { moveVelocity(g, l, i); }
+	else if (phase == 1) { project(tileId, i, 64); }
+	else { moveDye(g); }
 }

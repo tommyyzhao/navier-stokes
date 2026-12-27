@@ -4,7 +4,7 @@ import type { Gpu, Job } from './gpu.ts';
 import source from './ink.wgsl';
 import { RGB, absorbs, bands, light } from './pigments.ts';
 import { rasterize, resolve } from './shape.ts';
-import { Stage, attachable, still } from './stage.ts';
+import { Stage, attachable, direct, still } from './stage.ts';
 
 export type { Attach } from './attach.ts';
 
@@ -22,6 +22,8 @@ export interface InkOptions {
 	seed?: number;
 	/** Stop the clock. `step()` still works. */
 	paused?: boolean;
+	/** Upper bound on canvas pixels per CSS pixel. Defaults to the display density. */
+	maxDpr?: number;
 }
 /** A touch of the brush, in CSS px from the element's top left corner. */
 export interface Dab { x: number; y: number; to?: readonly [x: number, y: number]; radius: number; pigment: number; amount?: number; water?: number; hard?: number; drag?: readonly [x: number, y: number]; /** Steps of 1/60 s to wait. */ delay?: number }
@@ -35,7 +37,7 @@ const PIGMENTS = ['#2549a8', '#e7b112', '#b8325a', '#2e8a5a'], STROKES = 108, FL
 
 function random(seed: number) { let s = (seed * 2654435761) % 2147483647 || 1; return () => (s = (s * 48271) % 2147483647) / 2147483647; }
 
-/** A stroke right across and a flower: what a fresh sheet starts with. */
+/** A stroke and a bloom for the first presentation only. */
 function opening(w: number, h: number, count: number, seed: number): Dab[] {
 	const r = random(seed + 1), phase = r() * 6.28, high = 0.62 + 0.2 * r(), tilt = 0.08 + 0.12 * r(), size = Math.min(1, Math.max(0.4, Math.min(w, h * 1.6) / 900)), n = 40, out: Dab[] = [];
 	const at = (t: number): [number, number] => [w * (0.1 + 0.8 * t), h * (high + 0.1 * Math.sin(t * 5.2 + phase) - tilt * t)];
@@ -63,6 +65,7 @@ class InkStage extends Stage<InkOptions> {
 	private groups: GPUBindGroup[] = [];
 	private flip = 0;
 	private due: Dab[] = [];
+	private firstSheet = true;
 	/** Steps until everything has dried. */
 	private wet = 0;
 	private time = 0;
@@ -81,8 +84,9 @@ class InkStage extends Stage<InkOptions> {
 		this.uniforms = [0, 1].map(() => gpu.device.createBuffer({ size: FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
 		const press = gpu.job(source, 'press', [0, 1, 6, 11]), wash = gpu.job(source, 'wash', [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 13]);
 		await Promise.all([press.ready, wash.ready, this.picture().ready]);
+		if (this.gone || this.gpu !== gpu) return;
 		this.jobs = { press, wash };
-		this.reset();
+		this.reset(this.firstSheet && this.options.wash !== false);
 	}
 	protected clear() { for (const t of [...this.uniforms, ...this.state.flat(), ...this.films, this.sheet, this.small, this.guess]) t?.destroy(); }
 	protected changed() { this.resized(); }
@@ -132,12 +136,15 @@ class InkStage extends Stage<InkOptions> {
 		this.groups = []; this.shown.clear(); this.dirty = 2;
 	}
 
-	reset() {
+	reset(wash = false) {
+		this.firstSheet = false; // New sheet can arrive while the shaders are compiling.
+		this.brushes.clear();
+		this.due = [];
 		if (!this.jobs) return;
 		for (const t of this.state.flat()) t.destroy();
 		this.state = []; this.boxes = '';
 		this.resized();
-		this.due = this.options.wash === false ? [] : opening(this.canvas.clientWidth, this.canvas.clientHeight, this.paints.length, this.options.seed ?? 1);
+		if (wash) this.due = opening(this.canvas.clientWidth, this.canvas.clientHeight, this.paints.length, this.options.seed ?? 1);
 		this.wet = 2;
 		if (still()) for (let i = 0; i < 640 && (this.wet || this.due.length); i++) this.step(STEP);
 		this.wake(true);
@@ -151,6 +158,7 @@ class InkStage extends Stage<InkOptions> {
 
 	protected override listen(on: AddEventListenerOptions & { signal: AbortSignal }) {
 		const { element } = this;
+		element.addEventListener('pointerdown', (e) => this.move(e), on);
 		element.addEventListener('pointermove', (e) => this.move(e), on);
 		for (const end of ['pointerleave', 'pointerup', 'pointercancel'] as const) element.addEventListener(end, (e) => this.brushes.delete(e.pointerId), on);
 		element.addEventListener('focusin', (e) => {
@@ -177,6 +185,7 @@ class InkStage extends Stage<InkOptions> {
 			// As much as a row of touches a third of a radius apart would leave.
 			const much = Math.min(length, 2 * radius) / (radius * 0.3);
 			this.dab([{ ...from, to: [at.x, at.y], radius, water: (0.09 + 0.12 * press) * water * much, amount: 0.05 * press * much, pigment: pigment ?? this.pan % this.paints.length, drag: [dx * 0.12 * much, dy * 0.12 * much], hard: 0.55 }]);
+			if (e.buttons) direct();
 		}
 	}
 
